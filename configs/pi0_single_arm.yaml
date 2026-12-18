@@ -1,0 +1,32 @@
+# Pi0 single-arm policy deployment & rollout configuration (aligned with OpenPi DROID single-arm)
+policy_name: "pi0_single_arm"
+backend: "websocket"          # "websocket" | "local" | "scripted"
+action_type: "qpos"           # 8D: [7 joint positions, 1 gripper position]
+action_horizon_exec: 8        # Number of steps executed per action chunk inference
+
+websocket:
+  host: "127.0.0.1"
+  port: 8000
+  timeout_s: 30.0
+
+local:
+  train_config_name: "pi0_droid_finetune"
+  checkpoint_dir: "checkpoints/pi0_single_arm/latest"
+
+# RePO-VLA VCR high-value conditioning anchor (set null to omit if using vanilla SFT Pi0)
+value_conditioning:
+  enabled: true
+  value_token: 1.0
+
+observation_mapping:
+  exterior_camera_key: "observation/exterior_image_1_left"
+  wrist_camera_key: "observation/wrist_image_left"
+  joint_position_key: "observation/joint_position"
+  gripper_position_key: "observation/gripper_position"
+  image_size: [224, 224]
+
+rollout_recovery:
+  enabled: true
+  threshold_stat: "p95"       # "p95" | "max" | explicit integer override via CLI
+  planning_hold_frames: 4     # Handoff stabilization frames before planner takeover
+  qpos_action_stride: 1

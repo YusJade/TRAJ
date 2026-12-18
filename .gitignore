@@ -1,0 +1,28 @@
+# Collected trajectories & outputs
+data/
+outputs/
+eval_result/
+lerobot_datasets/
+*.hdf5
+*.h5
+*.mp4
+*.pkl
+*.cache/
+*_pre_recovery/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

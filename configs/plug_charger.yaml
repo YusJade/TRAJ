@@ -1,0 +1,48 @@
+task_id: "PlugCharger-v1"
+task_alias: "plug_charger"
+instruction: "Pick up the charger and plug it accurately into the wall receptacle."
+
+robot:
+  robot_uid: "panda_wristcam"
+  control_mode: "pd_joint_pos"
+  action_dim: 8
+  arm_dof: 7
+  gripper_open: 0.04
+  gripper_closed: -1.0
+  cameras:
+    exterior: "base_camera"
+    wrist: "hand_camera"
+  image_size: [224, 224]
+
+episode:
+  max_steps: 340
+  default_timeout_threshold: 190
+  timeout_stat: "p95"
+  save_video: true
+  video_fps: 20
+
+planner:
+  pre_grasp_height: 0.08
+  lift_height: 0.10
+  pre_insert_standoff: 0.055
+  max_in_hand_tilt_deg: 30.0
+  retreat_height: 0.10
+  max_recovery_attempts: 2
+
+perturbations:
+  premature_close:
+    probability: 1.0
+    close_ratio: 0.45
+    hold_steps: 12
+  grasp_slip:
+    probability: 1.0
+    force_open_steps: 24
+    lift_trigger_ratio: 0.25
+  grasp_position_offset:
+    probability: 1.0
+    offset_range_m: [0.022, 0.042]
+  grasp_orientation_mismatch:
+    probability: 1.0
+    yaw_range_deg: [38.0, 72.0]
+    tilt_range_deg: [12.0, 24.0]
+    lateral_shift_m: 0.014

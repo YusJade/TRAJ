@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "traj"
+version = "0.1.0"
+description = "Pi0 single-arm failure-recovery trajectory collection and evaluation toolkit on ManiSkill3 (StackCube-v1 & PlugCharger-v1), inspired by RePO-VLA / FRBench."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "YusJade" }]
+dependencies = [
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "h5py>=3.8.0",
+    "PyYAML>=6.0",
+    "Pillow>=9.5.0",
+]
+
+[project.optional-dependencies]
+sim = [
+    "mani_skill>=3.0.0b15",
+    "mplib>=0.1.1",
+    "sapien>=3.0.0b1",
+    "gymnasium>=0.29.1",
+    "imageio[ffmpeg]>=2.31.0",
+    "opencv-python-headless>=4.8.0",
+]
+pi0 = [
+    "websockets>=11.0",
+    "msgpack>=1.0.5",
+]
+lerobot = [
+    "pyarrow>=14.0.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "websockets>=11.0",
+    "msgpack>=1.0.5",
+    "imageio>=2.31.0",
+]
+
+[project.scripts]
+traj = "traj.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["traj*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

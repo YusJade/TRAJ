@@ -1,0 +1,47 @@
+task_id: "StackCube-v1"
+task_alias: "stack_cube"
+instruction: "Pick up the red cube and stack it stably onto the green cube."
+
+robot:
+  robot_uid: "panda_wristcam"
+  control_mode: "pd_joint_pos"
+  action_dim: 8
+  arm_dof: 7
+  gripper_open: 0.04
+  gripper_closed: -1.0
+  cameras:
+    exterior: "base_camera"
+    wrist: "hand_camera"
+  image_size: [224, 224]
+
+episode:
+  max_steps: 260
+  default_timeout_threshold: 140
+  timeout_stat: "p95"
+  save_video: true
+  video_fps: 20
+
+planner:
+  pre_grasp_height: 0.08
+  lift_height: 0.10
+  stack_clearance: 0.004
+  retreat_height: 0.08
+  max_recovery_attempts: 2
+
+perturbations:
+  premature_close:
+    probability: 1.0
+    close_ratio: 0.45
+    hold_steps: 12
+  grasp_slip:
+    probability: 1.0
+    force_open_steps: 24
+    lift_trigger_ratio: 0.25
+  grasp_position_offset:
+    probability: 1.0
+    offset_range_m: [0.028, 0.048]
+  grasp_orientation_mismatch:
+    probability: 1.0
+    yaw_range_deg: [32.0, 52.0]
+    tilt_range_deg: [16.0, 28.0]
+    lateral_shift_m: 0.016
