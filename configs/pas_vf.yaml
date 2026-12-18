@@ -1,0 +1,40 @@
+# RePO-VLA Progress-Aware Semantic Value Function (PAS-VF) configuration
+backbone:
+  # "vjepa2_clip" (Paper default: V-JEPA 2 + CLIP) | "clip_only" (Low-VRAM CLIP ViT + CLIP Text) | "lightweight" (Offline / CPU zero-download)
+  type: "vjepa2_clip"
+  vjepa2_model_id: "facebook/vjepa2-vitl-fpc64-256"
+  clip_model_id: "openai/clip-vit-large-patch14"
+  camera_fusion: "both"         # "both" (concat exterior + wrist features) | "exterior"
+  prefix_num_frames: 16         # Uniformly subsample K frames from prefix tau_{0:t} (pad start when t < K)
+  image_size: [224, 224]
+  cache_dir: "./data/value_feature_cache"
+
+adapters:
+  latent_dim: 256               # Shared semantic manifold Z dimension
+  hidden_dim: 512
+  dropout: 0.05
+
+training:
+  backend: "auto"               # "auto" (uses PyTorch if installed, else analytical NumPy AdamW) | "torch" | "numpy"
+  epochs: 40
+  batch_size: 64
+  learning_rate: 1.0e-3
+  weight_decay: 1.0e-4
+  val_ratio: 0.15
+  prefix_stride: 1              # Sample every `prefix_stride` frame prefixes during training
+  seed: 42
+
+reference_cluster:
+  # Terminal embeddings {z^v_{T_tau}} grouped by task/instruction so progress stays task-relative
+  group_by: "task_id"           # "task_id" | "instruction"
+  terminal_tail_frames: 3       # Include last M completed frames of each successful episode in C_ref
+  max_centroids: 16             # If >0 and cluster exceeds max_centroids, run K-Means; 0 keeps all terminal embeddings
+
+hindsight_labeling:
+  decay_alpha: 3.0              # RePO-VLA Eq. (4) reliability decay exponent alpha = 3.0
+
+visualization:
+  fps: 20
+  num_keyframes: 8
+  dpi: 160
+  show_vcr_label: true

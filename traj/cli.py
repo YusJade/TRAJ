@@ -4,22 +4,31 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import sys
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .collectors.eval_runner import evaluate_policy
 from .collectors.expert_collector import collect_expert_trajectories
 from .collectors.rollout_collector import collect_policy_rollouts
+from .dataset.hdf5_io import load_episode_hdf5
 from .dataset.lerobot_exporter import export_to_openpi_lerobot
-from .dataset.slicer import slice_recovery_directory
+from .dataset.slicer import discover_hdf5_files, slice_recovery_directory
 from .injectors.base import ALL_ERROR_TYPES
 from .policy.base import create_policy
+from .value.inference import PASVFInferenceEngine
+from .value.trainer import load_pas_vf_config, train_pas_vf
+from .value.visualizer import (
+    render_fig4_episode_plot,
+    render_multi_episode_comparison,
+    render_rollout_value_video,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="traj",
-        description="TRAJ: Pi0 single-arm failure-recovery trajectory collection & evaluation toolkit on ManiSkill3.",
+        description="TRAJ: Pi0 single-arm failure-recovery trajectory & PAS-VF value estimation toolkit on ManiSkill3.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -99,6 +108,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_lr.add_argument("--output-dir", required=True, help="Destination LeRobot dataset directory")
     p_lr.add_argument("--repo-id", default="local/traj_pi0_single_arm")
     p_lr.add_argument("--fps", type=int, default=20)
+
+    # 6. train-value (RePO-VLA PAS-VF training)
+    p_tv = sub.add_parser("train-value", help="Train RePO-VLA PAS-VF Vision & Text Adapters on successful train episodes.")
+    p_tv.add_argument("--train-dirs", nargs="+", required=True, help="Directories containing train [3000,4000] successful episodes")
+    p_tv.add_argument("--checkpoint-dir", default="./checkpoints/pas_vf", help="Output directory for PAS-VF weights & C_ref")
+    p_tv.add_argument("--config", default=None, help="Optional path to pas_vf.yaml")
+    p_tv.add_argument("--backbone", default=None, choices=["vjepa2_clip", "clip_only", "lightweight"])
+    p_tv.add_argument("--training-backend", default=None, choices=["auto", "torch", "numpy"])
+    p_tv.add_argument("--epochs", type=int, default=None)
+    p_tv.add_argument("--batch-size", type=int, default=None)
+    p_tv.add_argument("--lr", type=float, default=None)
+
+    # 7. infer-value (PAS-VF trajectory scoring & VCR hindsight relabeling)
+    p_iv = sub.add_parser("infer-value", help="Run PAS-VF value inference and optionally write back VCR value_label into HDF5.")
+    p_iv.add_argument("--checkpoint-dir", required=True, help="Trained PAS-VF checkpoint directory")
+    p_iv.add_argument("--input-dirs", nargs="+", required=True, help="Episode files or directories to score")
+    p_iv.add_argument("--config", default=None, help="Optional path to pas_vf.yaml")
+    p_iv.add_argument("--no-write-back", action="store_true", help="Do not modify input HDF5 files in-place")
+    p_iv.add_argument("--decay-alpha", type=float, default=None, help="Reliability decay exponent alpha (default 3.0)")
+    p_iv.add_argument("--report-path", default=None, help="Optional JSON summary output path")
+
+    # 8. vis-value (Synchronized Rollout+Value MP4 & Paper Fig. 4 static plots)
+    p_vv = sub.add_parser("vis-value", help="Visualize PAS-VF value estimation: Rollout+Value MP4 video & Fig. 4 curves.")
+    p_vv.add_argument("--input-paths", nargs="+", required=True, help="One or more episode HDF5 files or directories")
+    p_vv.add_argument("--output-dir", required=True, help="Directory to save rendered MP4 videos and PNG plots")
+    p_vv.add_argument("--checkpoint-dir", default=None, help="Optional PAS-VF checkpoint (if omitted, reads cached pas_vf_progress in HDF5)")
+    p_vv.add_argument("--config", default=None, help="Optional path to pas_vf.yaml")
+    p_vv.add_argument("--max-episodes", type=int, default=10, help="Maximum number of episodes to render")
+    p_vv.add_argument("--fps", type=int, default=20)
+    p_vv.add_argument("--num-keyframes", type=int, default=8)
+    p_vv.add_argument("--no-video", action="store_true", help="Only render static Fig. 4 PNG plots")
+    p_vv.add_argument("--no-vcr-curve", action="store_true", help="Hide secondary VCR label curve")
 
     return parser
 
@@ -199,6 +240,101 @@ def main(argv: Optional[List[str]] = None) -> int:
             fps=args.fps,
         )
         print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.command == "train-value":
+        cfg = load_pas_vf_config(args.config)
+        res = train_pas_vf(
+            train_dirs=args.train_dirs,
+            checkpoint_dir=args.checkpoint_dir,
+            config=cfg,
+            backbone_override=args.backbone,
+            epochs_override=args.epochs,
+            batch_size_override=args.batch_size,
+            lr_override=args.lr,
+            training_backend_override=args.training_backend,
+        )
+        print(json.dumps({"checkpoint_dir": res["checkpoint_dir"], "summary": res["summary"]}, indent=2))
+        return 0
+
+    if args.command == "infer-value":
+        cfg = load_pas_vf_config(args.config)
+        engine = PASVFInferenceEngine(checkpoint_dir=args.checkpoint_dir, config=cfg)
+        report = engine.infer_directory(
+            input_dirs=args.input_dirs,
+            write_back=not args.no_write_back,
+            output_report_path=args.report_path,
+            decay_alpha=args.decay_alpha,
+        )
+        print(json.dumps({"total_episodes": report["total_episodes"], "write_back": report["write_back"]}, indent=2))
+        return 0
+
+    if args.command == "vis-value":
+        cfg = load_pas_vf_config(args.config)
+        engine = PASVFInferenceEngine(checkpoint_dir=args.checkpoint_dir, config=cfg) if args.checkpoint_dir else None
+
+        files: List[Path] = []
+        for p in args.input_paths:
+            files.extend(discover_hdf5_files(p))
+        files = files[: max(1, int(args.max_episodes))]
+        if not files:
+            raise ValueError(f"No HDF5 episodes found in {args.input_paths}.")
+
+        out_root = Path(args.output_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+
+        rendered_items = []
+        comp_items: List[Tuple[dict, Optional[dict], str]] = []
+        for idx, fpath in enumerate(files):
+            ep = load_episode_hdf5(fpath)
+            inf_res = engine.infer_episode(ep, source_path=fpath) if engine is not None else None
+            attrs = ep.get("attrs", {})
+            stem = f"{idx:02d}_{attrs.get('task_id', 'task')}_{attrs.get('category', 'ep')}_seed{attrs.get('seed', 0)}"
+
+            fig_path = render_fig4_episode_plot(
+                ep_data=ep,
+                output_path=out_root / f"{stem}_fig4.png",
+                inference_result=inf_res,
+                num_keyframes=args.num_keyframes,
+                show_vcr_label=not args.no_vcr_curve,
+            )
+            vid_path = None
+            if not args.no_video:
+                vid_path = render_rollout_value_video(
+                    ep_data=ep,
+                    output_path=out_root / f"{stem}_rollout_value.mp4",
+                    inference_result=inf_res,
+                    fps=args.fps,
+                    show_vcr_label=not args.no_vcr_curve,
+                )
+            label = f"{attrs.get('category', 'ep')} (seed={attrs.get('seed', 0)})"
+            comp_items.append((ep, inf_res, label))
+            rendered_items.append(
+                {
+                    "source_hdf5": str(fpath),
+                    "fig4_plot": str(fig_path),
+                    "rollout_value_video": str(vid_path) if vid_path else None,
+                }
+            )
+
+        comp_path = None
+        if len(comp_items) >= 2:
+            comp_path = render_multi_episode_comparison(
+                episodes_with_results=comp_items,
+                output_path=out_root / "comparison_value_landscape.png",
+            )
+
+        print(
+            json.dumps(
+                {
+                    "output_dir": str(out_root),
+                    "rendered_count": len(rendered_items),
+                    "comparison_plot": str(comp_path) if comp_path else None,
+                    "items": rendered_items,
+                },
+                indent=2,
+            )
+        )
         return 0
 
     return 1

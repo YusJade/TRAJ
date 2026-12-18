@@ -96,6 +96,11 @@ def export_to_openpi_lerobot(
         ext_imgs = np.asarray(ep["exterior_rgb"], dtype=np.uint8)
         wrist_imgs = np.asarray(ep["wrist_rgb"], dtype=np.uint8)
         val_labels = np.asarray(ep["value_label"], dtype=np.float32)
+        pas_prog = (
+            np.asarray(ep["pas_vf_progress"], dtype=np.float32)
+            if "pas_vf_progress" in ep
+            else val_labels.copy()
+        )
         img_shape = tuple(int(x) for x in ext_imgs.shape[1:4])
 
         n_steps = int(qpos.shape[0])
@@ -126,6 +131,7 @@ def export_to_openpi_lerobot(
                     "observation/state": [qpos[t].tolist() for t in range(n_steps)],
                     "actions": [actions[t].tolist() for t in range(n_steps)],
                     "value_label": val_labels.tolist(),
+                    "pas_vf_progress": pas_prog.tolist(),
                     "prompt": [prompt] * n_steps,
                     "timestamp": timestamps.tolist(),
                     "frame_index": frame_indices.tolist(),
@@ -146,6 +152,7 @@ def export_to_openpi_lerobot(
                 state=qpos,
                 actions=actions,
                 value_label=val_labels,
+                pas_vf_progress=pas_prog,
                 timestamp=timestamps,
                 frame_index=frame_indices,
                 episode_index=ep_indices,
@@ -196,6 +203,7 @@ def export_to_openpi_lerobot(
             "observation/state": {"dtype": "float32", "shape": [8]},
             "actions": {"dtype": "float32", "shape": [8]},
             "value_label": {"dtype": "float32", "shape": [1]},
+            "pas_vf_progress": {"dtype": "float32", "shape": [1]},
         },
     }
     with open(meta_dir / "info.json", "w", encoding="utf-8") as f:

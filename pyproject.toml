@@ -34,11 +34,18 @@ pi0 = [
 lerobot = [
     "pyarrow>=14.0.0",
 ]
+value = [
+    "torch>=2.1.0",
+    "transformers>=4.42.0",
+    "matplotlib>=3.7.0",
+    "imageio[ffmpeg]>=2.31.0",
+]
 dev = [
     "pytest>=7.4.0",
     "websockets>=11.0",
     "msgpack>=1.0.5",
     "imageio>=2.31.0",
+    "matplotlib>=3.7.0",
 ]
 
 [project.scripts]

@@ -131,6 +131,11 @@ def save_episode_hdf5(
     is_error = np.asarray(episode_data["is_error_frame"], dtype=np.bool_)
     is_recovery = np.asarray(episode_data["is_recovery_frame"], dtype=np.bool_)
     value_label = np.asarray(episode_data["value_label"], dtype=np.float32)
+    pas_vf_progress = (
+        np.asarray(episode_data["pas_vf_progress"], dtype=np.float32)
+        if episode_data.get("pas_vf_progress") is not None
+        else None
+    )
 
     if h5py is not None:
         str_dt = h5py.string_dtype(encoding="utf-8")
@@ -156,6 +161,8 @@ def save_episode_hdf5(
             er_grp.create_dataset("is_error_frame", data=is_error)
             er_grp.create_dataset("is_recovery_frame", data=is_recovery)
             er_grp.create_dataset("value_label", data=value_label)
+            if pas_vf_progress is not None:
+                er_grp.create_dataset("pas_vf_progress", data=pas_vf_progress)
 
             for k, v in attrs.items():
                 if v is None:
@@ -187,6 +194,8 @@ def save_episode_hdf5(
         "is_recovery_frame": is_recovery,
         "value_label": value_label,
     }
+    if pas_vf_progress is not None:
+        arrays["pas_vf_progress"] = pas_vf_progress
     meta = {
         "attrs": attrs,
         "phase": phases,
@@ -225,7 +234,7 @@ def load_episode_hdf5(hdf5_path: Path | str) -> Dict[str, Any]:
                     out.append(item.decode("utf-8") if isinstance(item, (bytes, np.bytes_)) else str(item))
                 return out
 
-            return {
+            res_dict: Dict[str, Any] = {
                 "attrs": attrs,
                 "qpos": f["observations/qpos"][()],
                 "qvel": f["observations/qvel"][()],
@@ -241,6 +250,9 @@ def load_episode_hdf5(hdf5_path: Path | str) -> Dict[str, Any]:
                 "is_recovery_frame": f["error_recovery/is_recovery_frame"][()],
                 "value_label": f["error_recovery/value_label"][()],
             }
+            if "pas_vf_progress" in f["error_recovery"]:
+                res_dict["pas_vf_progress"] = f["error_recovery/pas_vf_progress"][()]
+            return res_dict
 
     if zipfile.is_zipfile(path):
         with zipfile.ZipFile(path, mode="r") as zf:
@@ -264,9 +276,50 @@ def load_episode_hdf5(hdf5_path: Path | str) -> Dict[str, Any]:
                 "value_label",
             ):
                 out[key] = np.load(io.BytesIO(zf.read(f"{key}.npy")), allow_pickle=False)
+            if "pas_vf_progress.npy" in zf.namelist():
+                out["pas_vf_progress"] = np.load(
+                    io.BytesIO(zf.read("pas_vf_progress.npy")), allow_pickle=False
+                )
             return out
 
     raise RuntimeError(f"Cannot open HDF5 file {path} because h5py is not installed.")
+
+
+def update_episode_value_hdf5(
+    hdf5_path: Path | str,
+    pas_vf_progress: np.ndarray,
+    value_label: np.ndarray,
+    pas_vf_episode_score: Optional[float] = None,
+) -> Path:
+    """Write learned PAS-VF `pas_vf_progress` and updated VCR `value_label` back into an episode HDF5."""
+    path = Path(hdf5_path)
+    prog = np.asarray(pas_vf_progress, dtype=np.float32)
+    vlab = np.asarray(value_label, dtype=np.float32)
+
+    if h5py is not None and not zipfile.is_zipfile(path):
+        with h5py.File(path, "r+") as f:
+            er_grp = f["error_recovery"]
+            if "pas_vf_progress" in er_grp:
+                del er_grp["pas_vf_progress"]
+            er_grp.create_dataset("pas_vf_progress", data=prog)
+
+            if "value_label" in er_grp:
+                del er_grp["value_label"]
+            er_grp.create_dataset("value_label", data=vlab)
+
+            f.attrs["pas_vf_labeled"] = True
+            if pas_vf_episode_score is not None:
+                f.attrs["pas_vf_episode_score"] = float(pas_vf_episode_score)
+        return path
+
+    ep = load_episode_hdf5(path)
+    ep["pas_vf_progress"] = prog
+    ep["value_label"] = vlab
+    attrs = dict(ep.pop("attrs"))
+    attrs["pas_vf_labeled"] = True
+    if pas_vf_episode_score is not None:
+        attrs["pas_vf_episode_score"] = float(pas_vf_episode_score)
+    return save_episode_hdf5(path, ep, attrs)
 
 
 def save_episode_video(

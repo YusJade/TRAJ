@@ -14,9 +14,6 @@ def discover_hdf5_files(input_dir: Path | str) -> List[Path]:
     root = Path(input_dir)
     if root.is_file():
         return [root]
-    data_subdir = root / "data"
-    if data_subdir.is_dir():
-        return sorted(data_subdir.glob("episode*.hdf5"), key=lambda p: p.name)
     return sorted(root.rglob("episode*.hdf5"), key=lambda p: str(p))
 
 
@@ -38,7 +35,7 @@ def slice_single_recovery_episode(
 
     def _slice_arrays(lo: int, hi: int, cat: str) -> Dict[str, Any]:
         length = hi - lo
-        return {
+        sliced = {
             "qpos": ep_data["qpos"][lo:hi].copy(),
             "qvel": ep_data["qvel"][lo:hi].copy(),
             "joint_position": ep_data["joint_position"][lo:hi].copy(),
@@ -53,6 +50,9 @@ def slice_single_recovery_episode(
             "is_recovery_frame": np.full((length,), cat == "recovery_suffix_reset", dtype=np.bool_),
             "value_label": compute_vcr_value_labels(length, category=cat),
         }
+        if "pas_vf_progress" in ep_data:
+            sliced["pas_vf_progress"] = ep_data["pas_vf_progress"][lo:hi].copy()
+        return sliced
 
     prefix_payload = _slice_arrays(0, split_idx, "failure_prefix")
     prefix_attrs = dict(attrs)

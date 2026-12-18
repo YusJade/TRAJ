@@ -299,6 +299,9 @@ class MockSingleArmManiSkillEnv(SingleArmEnvBase):
             wrist[max(0, wy - 8) : min(h, wy + 8), max(0, wx - 8) : min(w, wx + 8)] = np.array(
                 [210, 45, 45], dtype=np.uint8
             )
+        else:
+            # Dropped off table edge: visible in corner gutter far from goal
+            ext[h - 12 : h - 3, 3:12] = np.array([150, 35, 35], dtype=np.uint8)
 
         ex, ey = _world_to_px(self._tcp_pose[:2])
         ext[max(0, ey - 3) : min(h, ey + 3), max(0, ex - 3) : min(w, ex + 3)] = np.array(

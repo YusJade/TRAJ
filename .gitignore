@@ -3,6 +3,7 @@ data/
 outputs/
 eval_result/
 lerobot_datasets/
+checkpoints/
 *.hdf5
 *.h5
 *.mp4

@@ -75,6 +75,7 @@ episode{N}.hdf5
     ├── error_stage_precise         # ascii [T] ("pre_error", "error_active", "error_detected", "recovery", "normal")
     ├── is_error_frame              # bool [T]
     ├── is_recovery_frame           # bool [T]
+    ├── pas_vf_progress             # float32 [T] (optional: learned PAS-VF continuous semantic progress V(tau_{0:t}) in [0, 1])
     └── value_label                 # float32 [T] (RePO-VLA VCR hindsight value v_t in [0, 1])
 ```
 

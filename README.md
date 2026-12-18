@@ -20,6 +20,10 @@
      - **Failure-Recovery Trajectories (`recovery/`)**: Policy stall/failure automatically detected via timeout ($t > T_{\max}$), followed by in-place state-aware planner recovery, recorded with exact split-point metadata (`recovery_start_frame`) to separate the failure prefix and recovery suffix.
 - **Slicing & OpenPi Export (`traj slice`, `traj export-lerobot`)**:
   - Slices `failure-recovery` episodes into **failure prefixes** and **TSER reset recovery suffixes** ($t=0$ reset for RePO-VLA Stage-I RAI), computes **VCR hindsight value labels** ($1.0 / 0.0 / \text{reliability decay}$), and exports directly to **LeRobot v2** format for OpenPi training.
+- **RePO-VLA Value Estimation Architecture / PAS-VF (`traj train-value`, `traj infer-value`, `traj vis-value`)**:
+  - **Frozen Dual-Tower + Trainable Adapters**: Supports frozen `V-JEPA 2 + CLIP` (paper default), `CLIP-only` (low-VRAM), and `lightweight` (offline CPU/CI) backbones with `VisionAdapter` $f_\theta$ & `TextAdapter` $g_\phi$ trained via Monotonic Progress Alignment ($\mathcal{L}_{align}$).
+  - **Task-Relative Reference Cluster $\mathcal{C}_{ref}$ & VCR Relabeling**: Builds terminal success clusters $\mathcal{C}_{ref}$ grouped by task/instruction, estimates dense progress $V(\tau_{0:t}) = \max_{z \in \mathcal{C}_{ref}} \text{CosSim}(z_t^v, z)$, and writes learned VCR hindsight labels $\hat{v}_t$ back into HDF5 & LeRobot datasets.
+  - **Synchronized Video & Paper Fig. 4 Visualization**: Renders dual-camera `Rollout + Animated Value Curve` MP4 videos, RePO-VLA Fig. 4 keyframe-strip static landscape plots, and multi-trajectory comparison plots.
 
 ---
 
@@ -117,6 +121,32 @@ traj export-lerobot \
   --input-dirs data/expert/StackCube-v1/clean/train data/sliced/StackCube-v1/recovery_suffix_reset \
   --repo-id local/pi0_stack_cube_rai \
   --output-dir lerobot_datasets/pi0_stack_cube_rai
+```
+
+### 5. Train RePO-VLA PAS-VF Value Estimator, Relabel Dataset & Visualize (`Rollout Video + Value Curve`)
+
+```bash
+# 1) Train Vision & Text Adapters + build task-relative C_ref on train [3000, 4000] successes
+#    (--backbone vjepa2_clip on GPU server, or --backbone lightweight for instant CPU verification)
+traj train-value \
+  --train-dirs data/expert/StackCube-v1/clean/train data/expert/PlugCharger-v1/clean/train \
+  --checkpoint-dir checkpoints/pas_vf \
+  --backbone vjepa2_clip \
+  --epochs 40
+
+# 2) Run PAS-VF inference across collected trajectories & write learned pas_vf_progress + VCR value_label back into HDF5
+traj infer-value \
+  --checkpoint-dir checkpoints/pas_vf \
+  --input-dirs data/rollout/StackCube-v1 \
+  --report-path checkpoints/pas_vf/inference_report.json
+
+# 3) Render synchronized Rollout+Value MP4 videos & Paper Fig. 4 keyframe-strip value curves
+traj vis-value \
+  --checkpoint-dir checkpoints/pas_vf \
+  --input-paths \
+      data/rollout/StackCube-v1/pi0_single_arm/train/latest \
+      data/expert/StackCube-v1/perturbed/train \
+  --output-dir outputs/value_vis
 ```
 
 ---
