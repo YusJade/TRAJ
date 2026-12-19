@@ -159,7 +159,9 @@ def collect_policy_rollouts(
                         onset_reason=f"timeout_t>={t_max}",
                         parameters={"timeout_threshold": t_max},
                     )
-                    recovered = planner.recover_from_current_state(recorder=recorder, phase_prefix="recovery")
+                    recovered = planner.recover_from_current_state(
+                        recorder=recorder, phase_prefix="recovery", safe_retract=True
+                    )
                     recovery_succeeded = bool(recovered and env.is_success())
 
                     if recovery_succeeded:
@@ -225,6 +227,11 @@ def collect_policy_rollouts(
                 counts["rollout_fail"] += 1
 
             outcomes.append(outcome)
+            print(
+                f"[progress] rollout saved {len(outcomes)}/{num_episodes} seed={seed} "
+                f"counts={counts}",
+                flush=True,
+            )
     finally:
         env.close()
 

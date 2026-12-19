@@ -30,7 +30,7 @@ class PrematureCloseInjector(ErrorInjector):
         rng: np.random.Generator,
     ) -> Tuple[List[PrimitiveCommand], Dict[str, Any]]:
         robot_cfg = env.config.get("robot", {})
-        grip_open = float(robot_cfg.get("gripper_open", 0.04))
+        grip_open = float(robot_cfg.get("gripper_open", 1.0))
         grip_closed = float(robot_cfg.get("gripper_closed", -1.0))
 
         pre_pose = None

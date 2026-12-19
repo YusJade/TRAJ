@@ -1,0 +1,57 @@
+# RePO-VLA Two-Stage Pi0 Fine-Tuning Configuration (Stage I: RAI -> Stage II: VCR)
+
+model:
+  # Pretrained base weights (local OpenPi assets dir or GCS/S3 URI)
+  base_checkpoint_params: "/root/rl/openpi_assets/pi0_base/params"
+  action_dim: 32                # OpenPi Pi0 internal padded dimension (first 8 dims active for panda_wristcam)
+  effective_action_dim: 8       # 7 arm joints + 1 normalized gripper command
+  action_horizon: 50            # Pi0 flow-matching action chunk horizon
+  max_token_len: 48
+  use_delta_joint_actions: true # true -> delta on 7 arm joints + absolute on 1 gripper: mask=(7, -1)
+  use_quantile_norm: false
+
+  # Preset modes:
+  # - "lora": gemma_2b_lora + gemma_300m_lora + trainable projections & value_mlp (1x 24GB-48GB GPU)
+  # - "full": full 3.3B parameter FSDP fine-tuning (2-4x 80GB A100/H100)
+  finetune_mode: "lora"
+
+data:
+  roots:
+    - "./data"
+  repo_id: "traj_pi0_single_arm"
+  assets_base_dir: "./assets/pi0_traj"
+  num_workers: 4
+  enforce_train_split: true     # Hard-enforce split=='train' and seed in [3000, 4000]
+
+stage1_rai:
+  exp_name: "stage1_rai"
+  checkpoint_base_dir: "./checkpoints/pi0_two_stage"
+  # Eq. (1): weight lambda balancing TSER reset recovery suffixes against clean nominal demos
+  rai_lambda: 1.0
+  value_conditioning_enabled: false
+  fixed_value_token: 1.0
+  batch_size: 16
+  num_train_steps: 15000
+  learning_rate: 2.5e-5
+  warmup_steps: 500
+  save_interval: 2500
+  log_interval: 50
+  fsdp_devices: 1
+  seed: 42
+
+stage2_vcr:
+  exp_name: "stage2_vcr"
+  checkpoint_base_dir: "./checkpoints/pi0_two_stage"
+  # Automatically loads final params from Stage I RAI checkpoint unless overridden
+  init_from_stage1: true
+  require_pas_vf_labels: true
+  value_conditioning_enabled: true
+  deployment_value_token: 1.0   # Normalized success anchor v = 1.0 at inference
+  batch_size: 16
+  num_train_steps: 15000
+  learning_rate: 1.5e-5
+  warmup_steps: 500
+  save_interval: 2500
+  log_interval: 50
+  fsdp_devices: 1
+  seed: 42

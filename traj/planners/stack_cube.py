@@ -193,8 +193,11 @@ class StackCubePlanner(BaseTaskPlanner):
         self,
         recorder: Optional[TrajectoryRecorder] = None,
         phase_prefix: str = "recovery",
+        safe_retract: bool = False,
     ) -> bool:
         """Re-perceive live poses of cubeA and cubeB, clear collisions, re-grasp if needed, and stack."""
+        if safe_retract:
+            self._safe_retract_to_home(recorder, phase_prefix)
         for _attempt in range(self.max_recovery_attempts):
             st = self.env.get_privileged_state()
             if st["is_success"]:

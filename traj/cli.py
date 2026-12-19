@@ -15,6 +15,12 @@ from .dataset.hdf5_io import load_episode_hdf5
 from .dataset.lerobot_exporter import export_to_openpi_lerobot
 from .dataset.slicer import discover_hdf5_files, slice_recovery_directory
 from .injectors.base import ALL_ERROR_TYPES
+from .pi0_training.runner import (
+    inspect_two_stage_datasets,
+    prepare_two_stage_norm_stats,
+    run_openpi_stage_training,
+    serve_trained_pi0_policy,
+)
 from .policy.base import create_policy
 from .value.inference import PASVFInferenceEngine
 from .value.trainer import load_pas_vf_config, train_pas_vf
@@ -140,6 +146,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_vv.add_argument("--num-keyframes", type=int, default=8)
     p_vv.add_argument("--no-video", action="store_true", help="Only render static Fig. 4 PNG plots")
     p_vv.add_argument("--no-vcr-curve", action="store_true", help="Hide secondary VCR label curve")
+
+    # 9. pi0-inspect (Inspect Stage I RAI & Stage II VCR dataset slices & value stats)
+    p_pi = sub.add_parser("pi0-inspect", help="Inspect Stage I (RAI TSER) and Stage II (VCR) Pi0 training datasets.")
+    p_pi.add_argument("--data-dirs", nargs="+", required=True, help="PAS-VF labeled TRAJ HDF5 directories")
+    p_pi.add_argument("--config", default=None, help="Optional path to configs/pi0_two_stage.yaml")
+    p_pi.add_argument("--rai-lambda", type=float, default=None, help="Optional Eq. (1) lambda override")
+
+    # 10. pi0-stats (Compute OpenPi 32D (7, -1) delta norm_stats.json for RAI & VCR)
+    p_ps = sub.add_parser("pi0-stats", help="Compute OpenPi 32D (7, -1) delta norm_stats.json for RAI & VCR.")
+    p_ps.add_argument("--data-dirs", nargs="+", required=True, help="PAS-VF labeled TRAJ HDF5 directories")
+    p_ps.add_argument("--config", default=None, help="Optional path to configs/pi0_two_stage.yaml")
+    p_ps.add_argument("--mode", default=None, choices=["lora", "full"], help="Finetune mode preset")
+
+    # 11. pi0-train (Run Stage I RAI or Stage II VCR OpenPi training)
+    p_pt = sub.add_parser("pi0-train", help="Launch RePO-VLA Stage I (RAI) or Stage II (VCR) Pi0 fine-tuning.")
+    p_pt.add_argument("--stage", required=True, choices=["rai", "vcr"], help="Training stage: rai (Stage I) or vcr (Stage II)")
+    p_pt.add_argument("--mode", default=None, choices=["lora", "full"], help="LoRA (1x 24-48GB GPU) or Full FSDP")
+    p_pt.add_argument("--data-dirs", nargs="+", default=None, help="TRAJ HDF5 data directories")
+    p_pt.add_argument("--config", default=None, help="Optional path to configs/pi0_two_stage.yaml")
+    p_pt.add_argument("--openpi-root", default=None, help="Path to cloned openpi repository")
+    p_pt.add_argument("--init-params", default=None, help="Explicit checkpoint params path override")
+    p_pt.add_argument("--rai-lambda", type=float, default=None, help="Stage I Eq. (1) recovery mixing weight lambda")
+    p_pt.add_argument("--batch-size", type=int, default=None)
+    p_pt.add_argument("--steps", type=int, default=None)
+    p_pt.add_argument("--overwrite", action="store_true")
+    p_pt.add_argument("--resume", action="store_true")
+    p_pt.add_argument("--wandb", action="store_true", help="Enable Weights & Biases logging")
+
+    # 12. pi0-serve (Serve trained Stage I / Stage II checkpoint over WebSocket with v=1.0 anchor)
+    p_sv = sub.add_parser("pi0-serve", help="Serve a trained RAI or VCR Pi0 policy over WebSocket (default v=1.0).")
+    p_sv.add_argument("--checkpoint-dir", required=True, help="Trained step checkpoint directory")
+    p_sv.add_argument("--stage", default="vcr", choices=["rai", "vcr"])
+    p_sv.add_argument("--mode", default="lora", choices=["lora", "full"])
+    p_sv.add_argument("--port", type=int, default=8000)
+    p_sv.add_argument("--value-token", type=float, default=1.0, help="Fixed high-value inference anchor (default 1.0)")
+    p_sv.add_argument("--config", default=None)
+    p_sv.add_argument("--openpi-root", default=None)
 
     return parser
 
@@ -334,6 +377,53 @@ def main(argv: Optional[List[str]] = None) -> int:
                 },
                 indent=2,
             )
+        )
+        return 0
+
+    if args.command == "pi0-inspect":
+        report = inspect_two_stage_datasets(
+            data_dirs=args.data_dirs,
+            config_path=args.config,
+            rai_lambda=args.rai_lambda,
+        )
+        print(json.dumps(report, indent=2))
+        return 0
+
+    if args.command == "pi0-stats":
+        res = prepare_two_stage_norm_stats(
+            data_dirs=args.data_dirs,
+            config_path=args.config,
+            finetune_mode=args.mode,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+
+    if args.command == "pi0-train":
+        run_openpi_stage_training(
+            stage=args.stage,
+            data_dirs=args.data_dirs,
+            config_path=args.config,
+            openpi_root=args.openpi_root,
+            finetune_mode=args.mode,
+            init_params=args.init_params,
+            batch_size=args.batch_size,
+            num_steps=args.steps,
+            rai_lambda=args.rai_lambda,
+            overwrite=args.overwrite,
+            resume=args.resume,
+            wandb_enabled=args.wandb,
+        )
+        return 0
+
+    if args.command == "pi0-serve":
+        serve_trained_pi0_policy(
+            checkpoint_dir=args.checkpoint_dir,
+            stage=args.stage,
+            finetune_mode=args.mode,
+            port=args.port,
+            default_value_token=args.value_token,
+            config_path=args.config,
+            openpi_root=args.openpi_root,
         )
         return 0
 

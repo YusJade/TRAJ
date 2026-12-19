@@ -24,6 +24,9 @@
   - **Frozen Dual-Tower + Trainable Adapters**: Supports frozen `V-JEPA 2 + CLIP` (paper default), `CLIP-only` (low-VRAM), and `lightweight` (offline CPU/CI) backbones with `VisionAdapter` $f_\theta$ & `TextAdapter` $g_\phi$ trained via Monotonic Progress Alignment ($\mathcal{L}_{align}$).
   - **Task-Relative Reference Cluster $\mathcal{C}_{ref}$ & VCR Relabeling**: Builds terminal success clusters $\mathcal{C}_{ref}$ grouped by task/instruction, estimates dense progress $V(\tau_{0:t}) = \max_{z \in \mathcal{C}_{ref}} \text{CosSim}(z_t^v, z)$, and writes learned VCR hindsight labels $\hat{v}_t$ back into HDF5 & LeRobot datasets.
   - **Synchronized Video & Paper Fig. 4 Visualization**: Renders dual-camera `Rollout + Animated Value Curve` MP4 videos, RePO-VLA Fig. 4 keyframe-strip static landscape plots, and multi-trajectory comparison plots.
+- **RePO-VLA Two-Stage Pi0 Fine-Tuning (`traj pi0-inspect`, `traj pi0-stats`, `traj pi0-train`, `traj pi0-serve`)**:
+  - **Stage I — RAI (Recovery-Aware Initialization)**: Streams clean successes + on-the-fly TSER recovery suffixes (`[recovery_start_frame : T]` from perturbed expert & rollout recovery, dropping failure prefixes & pure failures) with Eq. (1) $\lambda$ weighting.
+  - **Stage II — VCR (Value-Conditioned Refinement)**: Inherits Stage I weights, injects `e_val = MLP_val(posemb_sincos(v_t))` into `Pi0` Prefix attention over full mixed trajectories with PAS-VF `value_label`, and serves detector-free inference anchored at $v = 1.0$. Supports both **LoRA** (1x 24–48GB GPU) and **Full FSDP** presets.
 
 ---
 
@@ -149,9 +152,24 @@ traj vis-value \
   --output-dir outputs/value_vis
 ```
 
+### 6. Two-Stage Pi0 Fine-Tuning (Stage I: RAI $\to$ Stage II: VCR)
+
+Full details and troubleshooting are in [docs/PI0_TWO_STAGE_TRAINING.md](docs/PI0_TWO_STAGE_TRAINING.md).
+
+```bash
+# One-click two-stage training (inspect -> 32D (7,-1) delta norm_stats -> Stage I RAI -> Stage II VCR)
+OPENPI_ROOT=/root/rl/openpi DATA_DIR=./data FINETUNE_MODE=lora bash scripts/run_pi0_two_stage.sh
+
+# Serve trained Stage II VCR checkpoint over WebSocket with fixed high-value anchor v=1.0
+/root/rl/openpi/.venv/bin/python -m traj.cli pi0-serve \
+  --checkpoint-dir ./checkpoints/pi0_two_stage/pi0_traj_vcr_lora/stage2_vcr/15000 \
+  --stage vcr --mode lora --port 8000 --value-token 1.0
+```
+
 ---
 
 ## Documentation
 
 - Architecture Decisions: [docs/decisions-traj.md](docs/decisions-traj.md)
 - HDF5 / Metadata / Split-Point Spec: [docs/DATA_FORMAT.md](docs/DATA_FORMAT.md)
+- Two-Stage Pi0 Training Guide (RAI + VCR): [docs/PI0_TWO_STAGE_TRAINING.md](docs/PI0_TWO_STAGE_TRAINING.md)

@@ -7,7 +7,7 @@ action_horizon_exec: 8        # Number of steps executed per action chunk infere
 websocket:
   host: "127.0.0.1"
   port: 8000
-  timeout_s: 30.0
+  timeout_s: 600.0
 
 local:
   train_config_name: "pi0_droid_finetune"

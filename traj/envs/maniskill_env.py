@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 import numpy as np
@@ -138,11 +139,15 @@ class ManiSkillSingleArmEnv(SingleArmEnvBase):
         }
         if sim_backend and sim_backend != "auto":
             make_kwargs["sim_backend"] = sim_backend
+        render_backend = os.environ.get("TRAJ_RENDER_BACKEND", "")
+        if render_backend:
+            make_kwargs["render_backend"] = render_backend
 
         self._env = gym.make(self.task_id, **make_kwargs)
         self._last_obs_raw: Any = None
         self._last_info: Dict[str, Any] = {}
         self._mplib_planner: Any = None
+        self._home_qpos: Optional[np.ndarray] = None
 
     @property
     def unwrapped(self) -> Any:
@@ -166,9 +171,12 @@ class ManiSkillSingleArmEnv(SingleArmEnvBase):
                 joint_vel_limits=np.ones(7),
                 joint_acc_limits=np.ones(7),
             )
-            base_p = _to_numpy_unbatched(robot.pose.p)
-            base_q = _to_numpy_unbatched(robot.pose.q)
-            self._mplib_planner.set_base_pose(np.concatenate([base_p, base_q]))
+            base_p = np.asarray(_to_numpy_unbatched(robot.pose.p), dtype=np.float64)
+            base_q = np.asarray(_to_numpy_unbatched(robot.pose.q), dtype=np.float64)
+            if hasattr(mplib, "Pose"):
+                self._mplib_planner.set_base_pose(mplib.Pose(p=base_p, q=base_q))
+            else:
+                self._mplib_planner.set_base_pose(np.concatenate([base_p, base_q]))
         except Exception:
             self._mplib_planner = None
         return self._mplib_planner
@@ -228,7 +236,9 @@ class ManiSkillSingleArmEnv(SingleArmEnvBase):
         raw_obs, info = self._env.reset(seed=valid_seed)
         self._last_obs_raw = raw_obs
         self._last_info = dict(info) if isinstance(info, dict) else {}
-        return self._extract_obs(raw_obs)
+        obs = self._extract_obs(raw_obs)
+        self._home_qpos = np.asarray(obs["qpos"][:7], dtype=np.float32).copy()
+        return obs
 
     def step(self, action: np.ndarray) -> Tuple[Dict[str, Any], float, bool, bool, Dict[str, Any]]:
         act = np.asarray(action, dtype=np.float32).reshape(-1)
@@ -327,13 +337,14 @@ class ManiSkillSingleArmEnv(SingleArmEnvBase):
 
         raw_qpos = _to_numpy_unbatched(self.unwrapped.agent.robot.get_qpos()).astype(np.float64)
         mp_pose = mplib.Pose(p=target_ee_pose[:3], q=target_ee_pose[3:7])
+        plan_global_fn = getattr(planner, "plan_pose", None) or planner.plan_qpos_to_pose
         res = (
             planner.plan_screw(mp_pose, raw_qpos, time_step=1.0 / 20.0)
             if use_screw
-            else planner.plan_qpos_to_pose(mp_pose, raw_qpos, time_step=1.0 / 20.0)
+            else plan_global_fn(mp_pose, raw_qpos, time_step=1.0 / 20.0)
         )
         if res.get("status") != "Success" and use_screw:
-            res = planner.plan_qpos_to_pose(mp_pose, raw_qpos, time_step=1.0 / 20.0)
+            res = plan_global_fn(mp_pose, raw_qpos, time_step=1.0 / 20.0)
         if res.get("status") != "Success":
             return None
         positions = np.asarray(res["position"], dtype=np.float32)[:, :7]

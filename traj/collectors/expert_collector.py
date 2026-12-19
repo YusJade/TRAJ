@@ -99,6 +99,11 @@ def collect_expert_trajectories(
                     contains_recovery=False,
                 )
                 saved_outcomes.append(outcome)
+                print(
+                    f"[progress] {mode_key} saved {len(saved_outcomes)}/{num_episodes} "
+                    f"seed={seed} ep={ep_id}",
+                    flush=True,
+                )
                 attempt_stats["saved_episodes"] += 1
         else:
             injector_map = build_injectors_from_spec(error_types, task_config=task_cfg)
@@ -163,6 +168,11 @@ def collect_expert_trajectories(
                     extra_metadata={"cycle_idx": cycle_idx, "error_params": attempt.parameters},
                 )
                 saved_outcomes.append(outcome)
+                print(
+                    f"[progress] {mode_key} saved {len(saved_outcomes)}/{num_episodes} "
+                    f"seed={seed} ep={ep_id}",
+                    flush=True,
+                )
                 attempt_stats["saved_episodes"] += 1
                 attempt_stats["by_error_type"][err_name]["saved"] += 1
     finally:

@@ -7,7 +7,7 @@ robot:
   control_mode: "pd_joint_pos"
   action_dim: 8
   arm_dof: 7
-  gripper_open: 0.04
+  gripper_open: 1.0
   gripper_closed: -1.0
   cameras:
     exterior: "base_camera"

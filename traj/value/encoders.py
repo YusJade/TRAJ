@@ -140,8 +140,13 @@ class VJEPA2ClipDualTower(FrozenDualTowerEncoder):
                 batch_clips = clips[start : start + self.batch_size]
                 inputs = self._video_processor(batch_clips, return_tensors="pt")
                 inputs = {k: v.to(self.device) for k, v in inputs.items()}
-                outputs = self._video_model(**inputs)
-                hidden = outputs.last_hidden_state.mean(dim=1)
+                if str(self.device).startswith("cuda"):
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
+                        outputs = self._video_model(**inputs)
+                        hidden = outputs.last_hidden_state.mean(dim=1)
+                else:
+                    outputs = self._video_model(**inputs)
+                    hidden = outputs.last_hidden_state.mean(dim=1)
                 feats.append(hidden.detach().cpu().to(torch.float32).numpy())
         return np.concatenate(feats, axis=0)
 

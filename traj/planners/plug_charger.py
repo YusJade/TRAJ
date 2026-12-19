@@ -205,6 +205,7 @@ class PlugChargerPlanner(BaseTaskPlanner):
         self,
         recorder: Optional[TrajectoryRecorder] = None,
         phase_prefix: str = "recovery",
+        safe_retract: bool = False,
     ) -> bool:
         """Live state-aware recovery for PlugCharger-v1.
 
@@ -214,6 +215,8 @@ class PlugChargerPlanner(BaseTaskPlanner):
           let charger settle on table, re-perceives live `charger_base_pose`, re-grasps, lifts,
           and inserts.
         """
+        if safe_retract and not self.env.get_privileged_state().get("is_grasping_target", False):
+            self._safe_retract_to_home(recorder, phase_prefix)
         for attempt_idx in range(self.max_recovery_attempts):
             st = self.env.get_privileged_state()
             if st["is_success"]:

@@ -120,8 +120,9 @@ class MockSingleArmManiSkillEnv(SingleArmEnvBase):
         self._off_table = False
 
         rng = np.random.default_rng(valid_seed)
-        # Initial home pose: gripper open (+0.04)
-        self._qpos = np.array([0.0, 0.0, 0.24, 0.0, 0.0, 0.0, 0.0, 0.04], dtype=np.float64)
+        # Initial home pose: gripper open (+1.0)
+        self._qpos = np.array([0.0, 0.0, 0.24, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        self._home_qpos = self._qpos[:7].astype(np.float32).copy()
         self._qvel = np.zeros(8, dtype=np.float64)
         self._tcp_pose = self._qpos_to_tcp_pose(self._qpos)
 
@@ -164,7 +165,7 @@ class MockSingleArmManiSkillEnv(SingleArmEnvBase):
         max_delta = 0.06
         delta_arm = np.clip(act[:7] - self._qpos[:7], -max_delta, max_delta)
         self._qpos[:7] = self._qpos[:7] + delta_arm
-        self._qpos[7] = float(np.clip(act[7], -1.0, 0.04))
+        self._qpos[7] = float(np.clip(act[7], -1.0, 1.0))
         self._qvel = self._qpos - prev_qpos
         self._tcp_pose = self._qpos_to_tcp_pose(self._qpos)
 

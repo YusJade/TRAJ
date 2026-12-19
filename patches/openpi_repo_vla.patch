@@ -1,0 +1,137 @@
+--- a/src/openpi/training/data_loader.py
++++ b/src/openpi/training/data_loader.py
+@@ -6,7 +6,13 @@
+ 
+ import jax
+ import jax.numpy as jnp
+-import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
++try:
++    import lerobot.common.datasets.lerobot_dataset as lerobot_dataset
++except ModuleNotFoundError:
++    try:
++        import lerobot.datasets.lerobot_dataset as lerobot_dataset
++    except ModuleNotFoundError:
++        lerobot_dataset = None
+ import numpy as np
+ import torch
+ 
+--- a/src/openpi/policies/droid_policy.py
++++ b/src/openpi/policies/droid_policy.py
+@@ -63,8 +63,12 @@
+             "image_mask": dict(zip(names, image_masks, strict=True)),
+         }
+ 
++        raw_val = data.get("value_label", data.get("value_token", data.get("value", None)))
++        if raw_val is not None:
++            inputs["value"] = np.clip(np.asarray(raw_val, dtype=np.float32).reshape(1), 0.0, 1.0)
++
+         if "actions" in data:
+-            inputs["actions"] = data["actions"]
++            inputs["actions"] = transforms.pad_to_dim(data["actions"], self.action_dim)
+ 
+         if "prompt" in data:
+             inputs["prompt"] = data["prompt"]
+--- a/src/openpi/models/model.py
++++ b/src/openpi/models/model.py
+@@ -99,6 +99,8 @@
+     token_ar_mask: at.Int[ArrayT, "*b l"] | None = None
+     # Token loss mask (for FAST autoregressive model).
+     token_loss_mask: at.Bool[ArrayT, "*b l"] | None = None
++    # Optional RePO-VLA VCR progress-aware value conditioning scalar in [0, 1].
++    value: at.Float[ArrayT, "*b 1"] | None = None
+ 
+     @classmethod
+     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
+@@ -118,6 +120,7 @@
+             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
+             token_ar_mask=data.get("token_ar_mask"),
+             token_loss_mask=data.get("token_loss_mask"),
++            value=data.get("value"),
+         )
+ 
+     def to_dict(self) -> at.PyTree[ArrayT]:
+@@ -197,6 +200,7 @@
+         tokenized_prompt_mask=observation.tokenized_prompt_mask,
+         token_ar_mask=observation.token_ar_mask,
+         token_loss_mask=observation.token_loss_mask,
++        value=observation.value,
+     )
+ 
+ 
+--- a/src/openpi/models/pi0.py
++++ b/src/openpi/models/pi0.py
+@@ -73,6 +73,7 @@
+     action_dim: int = 32
+     action_horizon: int = 50
+     max_token_len: int = 48
++    use_value_conditioning: bool = False
+ 
+     @property
+     @override
+@@ -103,6 +104,11 @@
+                 state=jax.ShapeDtypeStruct([batch_size, self.action_dim], jnp.float32),
+                 tokenized_prompt=jax.ShapeDtypeStruct([batch_size, self.max_token_len], jnp.int32),
+                 tokenized_prompt_mask=jax.ShapeDtypeStruct([batch_size, self.max_token_len], bool),
++                value=(
++                    jax.ShapeDtypeStruct([batch_size, 1], jnp.float32)
++                    if self.use_value_conditioning
++                    else None
++                ),
+             )
+         action_spec = jax.ShapeDtypeStruct([batch_size, self.action_horizon, self.action_dim], jnp.float32)
+ 
+@@ -136,6 +142,7 @@
+ 
+     def __init__(self, config: Pi0Config, rngs: nnx.Rngs):
+         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
++        self.use_value_conditioning = config.use_value_conditioning
+         paligemma_config = _gemma.get_config(config.paligemma_variant)
+         action_expert_config = _gemma.get_config(config.action_expert_variant)
+         # TODO: rewrite gemma in NNX. For now, use bridge.
+@@ -160,6 +167,9 @@
+         self.action_time_mlp_in = nnx.Linear(2 * action_expert_config.width, action_expert_config.width, rngs=rngs)
+         self.action_time_mlp_out = nnx.Linear(action_expert_config.width, action_expert_config.width, rngs=rngs)
+         self.action_out_proj = nnx.Linear(action_expert_config.width, config.action_dim, rngs=rngs)
++        if self.use_value_conditioning:
++            self.value_mlp_in = nnx.Linear(paligemma_config.width, paligemma_config.width, rngs=rngs)
++            self.value_mlp_out = nnx.Linear(paligemma_config.width, paligemma_config.width, rngs=rngs)
+ 
+     @at.typecheck
+     def embed_prefix(
+@@ -188,6 +198,18 @@
+             input_mask.append(obs.tokenized_prompt_mask)
+             # full attention between image and language inputs
+             ar_mask += [False] * tokenized_inputs.shape[1]
++        if self.use_value_conditioning:
++            bsz = obs.state.shape[0]
++            v_scalar = (
++                jnp.ones((bsz,), dtype=jnp.float32)
++                if obs.value is None
++                else jnp.reshape(jnp.asarray(obs.value, dtype=jnp.float32), (bsz,))
++            )
++            v_emb = posemb_sincos(v_scalar, self.value_mlp_in.in_features, min_period=4e-3, max_period=4.0)
++            v_tok = self.value_mlp_out(nnx.swish(self.value_mlp_in(v_emb)))[:, None, :].astype(tokens[0].dtype)
++            tokens.append(v_tok)
++            input_mask.append(jnp.ones((bsz, 1), dtype=jnp.bool_))
++            ar_mask += [False]
+         tokens = jnp.concatenate(tokens, axis=1)
+         input_mask = jnp.concatenate(input_mask, axis=1)
+         ar_mask = jnp.array(ar_mask)
+--- a/src/openpi/training/weight_loaders.py
++++ b/src/openpi/training/weight_loaders.py
+@@ -48,12 +48,13 @@
+     """
+ 
+     params_path: str
++    missing_regex: str = ".*lora.*|.*value_.*"
+ 
+     def load(self, params: at.Params) -> at.Params:
+         # We are loading np.ndarray and relying on the training code to properly convert and shard the params.
+         loaded_params = _model.restore_params(download.maybe_download(self.params_path), restore_type=np.ndarray)
+-        # Add all missing LoRA weights.
+-        return _merge_params(loaded_params, params, missing_regex=".*lora.*")
++        # Add all missing LoRA and newly added value-conditioning weights.
++        return _merge_params(loaded_params, params, missing_regex=self.missing_regex)
+ 
+ 
+ @dataclasses.dataclass(frozen=True)

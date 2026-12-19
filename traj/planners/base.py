@@ -136,10 +136,43 @@ class BaseTaskPlanner(abc.ABC):
     ) -> Tuple[bool, Optional[AttemptRecord]]:
         """Execute full expert plan with optional E1-E4 stage interception & automatic recovery."""
 
+    def _safe_retract_to_home(
+        self,
+        recorder: Optional[TrajectoryRecorder],
+        phase_prefix: str,
+    ) -> None:
+        """Smoothly interpolate arm joints back to `_home_qpos` with gripper open.
+
+        Policy rollout drift can leave the arm in a self-collision state where `mplib`
+        refuses to plan; retracting in joint space restores a collision-free start pose.
+        """
+        home = getattr(self.env, "_home_qpos", None)
+        if home is None:
+            return
+        obs = self.env.get_obs()
+        cur = np.asarray(obs["qpos"], dtype=np.float32)[:7]
+        home_arr = np.asarray(home, dtype=np.float32)[:7]
+        if float(np.linalg.norm(cur - home_arr)) < 1e-3:
+            return
+        steps = 24
+        self._current_gripper_cmd = self.gripper_open_val
+        for i in range(1, steps + 1):
+            if self.env.step_count >= self.env.max_steps:
+                break
+            a = i / steps
+            a = a * a * (3.0 - 2.0 * a)
+            q = cur + (home_arr - cur) * a
+            act = np.concatenate([q, [self.gripper_open_val]]).astype(np.float32)
+            obs_before = self.env.get_obs()
+            if recorder is not None:
+                recorder.record_step(obs_before, act, phase=f"{phase_prefix}_safe_retract")
+            self.env.step(act)
+
     @abc.abstractmethod
     def recover_from_current_state(
         self,
         recorder: Optional[TrajectoryRecorder] = None,
         phase_prefix: str = "recovery",
+        safe_retract: bool = False,
     ) -> bool:
         """Execute live state-aware recovery from the current environment state to task completion."""

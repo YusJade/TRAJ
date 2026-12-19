@@ -148,5 +148,5 @@ class ScriptedTestPolicy(SingleArmPolicy):
         wobble = 0.015 * np.sin(float(self._step_idx))
         chunk[:, 0] += wobble
         chunk[:, 1] -= wobble
-        chunk[:, 7] = 0.04
+        chunk[:, 7] = 1.0
         return chunk
