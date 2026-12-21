@@ -61,7 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rol.add_argument("--task", required=True, help="ManiSkill task: StackCube-v1 or PlugCharger-v1")
     p_rol.add_argument("--split", default="train", choices=["train", "eval"])
     p_rol.add_argument("--episodes", type=int, default=20)
-    p_rol.add_argument("--policy-backend", default="websocket", choices=["websocket", "local", "scripted"])
+    p_rol.add_argument("--policy-backend", default="websocket", choices=["websocket", "local", "smolvla", "scripted"])
+    p_rol.add_argument("--action-horizon-exec", type=int, default=None, help="Override action chunk execution steps (default 8)")
     p_rol.add_argument("--ws-host", default="127.0.0.1")
     p_rol.add_argument("--ws-port", type=int, default=8000)
     p_rol.add_argument("--checkpoint-dir", default=None)
@@ -87,7 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--perturbation-mode", default="open_gripper", choices=["open_gripper", "position_jolt"])
     p_ev.add_argument("--open-gripper-duration", type=int, default=20)
     p_ev.add_argument("--open-gripper-start-step", type=int, default=12)
-    p_ev.add_argument("--policy-backend", default="websocket", choices=["websocket", "local", "scripted"])
+    p_ev.add_argument("--policy-backend", default="websocket", choices=["websocket", "local", "smolvla", "scripted"])
+    p_ev.add_argument("--action-horizon-exec", type=int, default=None, help="Override action chunk execution steps (default 8)")
     p_ev.add_argument("--ws-host", default="127.0.0.1")
     p_ev.add_argument("--ws-port", type=int, default=8000)
     p_ev.add_argument("--checkpoint-dir", default=None)
@@ -109,11 +111,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_sl.add_argument("--no-suffix", action="store_true", help="Skip writing recovery_suffix_reset episodes")
 
     # 5. export-lerobot
-    p_lr = sub.add_parser("export-lerobot", help="Export TRAJ HDF5 episodes into OpenPi single-arm LeRobot v2 format.")
+    p_lr = sub.add_parser("export-lerobot", help="Export TRAJ HDF5 episodes into OpenPi or SmolVLA LeRobot v2 format.")
     p_lr.add_argument("--input-dirs", nargs="+", required=True, help="One or more episode directories")
     p_lr.add_argument("--output-dir", required=True, help="Destination LeRobot dataset directory")
     p_lr.add_argument("--repo-id", default="local/traj_pi0_single_arm")
     p_lr.add_argument("--fps", type=int, default=20)
+    p_lr.add_argument("--schema", default="openpi", choices=["openpi", "smolvla"], help="Column schema: openpi or smolvla")
+    p_lr.add_argument("--stage", default=None, choices=["clean", "rai", "vcr"], help="Optional RePO-VLA stage filtering/slicing")
+    p_lr.add_argument("--include-value-state", action="store_true", help="Append 9th value scalar dim to observation.state")
+    p_lr.add_argument("--fixed-value-token", type=float, default=1.0, help="Fixed value scalar for clean/rai (default 1.0)")
+    p_lr.add_argument("--require-pas-vf-labels", action="store_true", help="Require PAS-VF labels on rollout_fail in vcr stage")
+    p_lr.add_argument("--enforce-train-split", action="store_true", help="Reject any non-train episode during export")
 
     # 6. train-value (RePO-VLA PAS-VF training)
     p_tv = sub.add_parser("train-value", help="Train RePO-VLA PAS-VF Vision & Text Adapters on successful train episodes.")
@@ -217,6 +225,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             train_config_name=args.train_config_name,
             scripted_behavior=args.scripted_behavior,
             value_token=args.value_token,
+            action_horizon_exec=args.action_horizon_exec,
         )
         res = collect_policy_rollouts(
             task=args.task,
@@ -245,6 +254,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             train_config_name=args.train_config_name,
             scripted_behavior=args.scripted_behavior,
             value_token=args.value_token,
+            action_horizon_exec=args.action_horizon_exec,
         )
         res = evaluate_policy(
             task=args.task,
@@ -281,6 +291,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             output_dir=args.output_dir,
             repo_id=args.repo_id,
             fps=args.fps,
+            schema=args.schema,
+            stage=args.stage,
+            include_value_state=args.include_value_state,
+            fixed_value_token=args.fixed_value_token,
+            require_pas_vf_labels=args.require_pas_vf_labels,
+            enforce_train_split=args.enforce_train_split,
         )
         print(json.dumps(summary, indent=2))
         return 0

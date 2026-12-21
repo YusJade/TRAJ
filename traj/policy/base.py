@@ -89,14 +89,16 @@ def create_policy(
     train_config_name: Optional[str] = None,
     scripted_behavior: str = "mixed",
     value_token: Optional[float] = None,
+    action_horizon_exec: Optional[int] = None,
 ) -> SingleArmPolicy:
-    """Factory creating WebSocket, Local OpenPi, or Scripted single-arm policy."""
+    """Factory creating WebSocket, Local OpenPi, Local SmolVLA, or Scripted single-arm policy."""
     from .pi0_local import Pi0LocalPolicy
     from .pi0_websocket import Pi0WebsocketPolicy
     from .scripted_policy import ScriptedTestPolicy
+    from .smolvla_local import SmolVLALocalPolicy
 
     cfg = policy_config or load_policy_config()
-    horizon = int(cfg.get("action_horizon_exec", 8))
+    horizon = int(action_horizon_exec if action_horizon_exec is not None else cfg.get("action_horizon_exec", 8))
     vc_cfg = cfg.get("value_conditioning", {})
     v_tok = (
         value_token
@@ -127,10 +129,20 @@ def create_policy(
             action_horizon_exec=horizon,
             value_token=v_tok,
         )
+    if mode in ("smolvla", "smolvla_local"):
+        ckpt = checkpoint_dir or "checkpoints/smolvla/latest"
+        return SmolVLALocalPolicy(
+            checkpoint_dir=ckpt,
+            action_horizon_exec=horizon,
+            value_token=v_tok,
+            use_value_state=True,
+        )
     if mode in ("scripted", "mock"):
         return ScriptedTestPolicy(
             behavior=scripted_behavior,
             action_horizon_exec=horizon,
             value_token=v_tok,
         )
-    raise ValueError(f"Unsupported policy backend '{backend}'. Expected 'websocket', 'local', or 'scripted'.")
+    raise ValueError(
+        f"Unsupported policy backend '{backend}'. Expected 'websocket', 'local', 'smolvla', or 'scripted'."
+    )

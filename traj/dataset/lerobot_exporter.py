@@ -1,11 +1,11 @@
-"""Export TRAJ episodes to OpenPi single-arm LeRobot v2 compatible dataset + norm_stats.json."""
+"""Export TRAJ episodes to OpenPi or SmolVLA single-arm LeRobot v2 compatible dataset + stats."""
 
 from __future__ import annotations
 
 import io
 import json
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
 from .hdf5_io import load_episode_hdf5
@@ -22,10 +22,13 @@ def _encode_png_bytes(rgb: np.ndarray) -> bytes:
 
 def _compute_norm_stats(states: np.ndarray, actions: np.ndarray) -> Dict[str, Any]:
     """Compute OpenPi-compatible z-score & quantile normalization statistics."""
+
     def _stats_for(arr: np.ndarray) -> Dict[str, Any]:
         return {
             "mean": np.mean(arr, axis=0).astype(np.float64).tolist(),
             "std": np.maximum(np.std(arr, axis=0), 1e-6).astype(np.float64).tolist(),
+            "min": np.min(arr, axis=0).astype(np.float64).tolist(),
+            "max": np.max(arr, axis=0).astype(np.float64).tolist(),
             "q01": np.quantile(arr, 0.01, axis=0).astype(np.float64).tolist(),
             "q99": np.quantile(arr, 0.99, axis=0).astype(np.float64).tolist(),
         }
@@ -38,21 +41,82 @@ def _compute_norm_stats(states: np.ndarray, actions: np.ndarray) -> Dict[str, An
     }
 
 
+def _select_episode_slice(
+    attrs: Dict[str, Any],
+    total_len: int,
+    stage: Optional[str],
+    require_pas_vf_labels: bool = False,
+) -> Optional[tuple[int, int, str]]:
+    """Return `(slice_lo, slice_hi, reason)` or `None` if episode is filtered out."""
+    if total_len <= 0:
+        return None
+    if stage is None:
+        return 0, total_len, "all"
+
+    st = str(stage).strip().lower()
+    cat = str(attrs.get("category", "")).lower()
+    succ = bool(attrs.get("success", False))
+    contains_rec = bool(attrs.get("contains_recovery", False))
+    rec_start = int(attrs.get("recovery_start_frame", -1))
+    pas_labeled = bool(attrs.get("pas_vf_labeled", False))
+
+    if st == "clean":
+        if succ and (not contains_rec) and cat in ("expert_clean", "rollout_success", ""):
+            return 0, total_len, "clean"
+        return None
+
+    if st == "rai":
+        if cat in ("rollout_fail", "failure_prefix") or not succ:
+            return None
+        if cat == "recovery_suffix_reset" or bool(attrs.get("tser_episode_reset", False)):
+            return 0, total_len, "rai_reset_suffix"
+        if cat in ("expert_perturbed", "rollout_failure_recovery") or contains_rec:
+            if 0 <= rec_start < total_len:
+                return rec_start, total_len, "rai_tser_suffix"
+            return None
+        return 0, total_len, "rai_clean"
+
+    if st == "vcr":
+        if require_pas_vf_labels and (not pas_labeled) and cat == "rollout_fail":
+            raise ValueError(
+                f"Stage II VCR export requires PAS-VF labeled trajectories (`traj infer-value`), "
+                f"but episode (category='{cat}') has pas_vf_labeled=False."
+            )
+        return 0, total_len, "vcr_full"
+
+    raise ValueError(f"Unsupported export stage '{stage}'. Expected None, 'clean', 'rai', or 'vcr'.")
+
+
 def export_to_openpi_lerobot(
     input_dirs: Sequence[Path | str],
     output_dir: Path | str,
     repo_id: str = "local/traj_pi0_single_arm",
     fps: int = 20,
+    schema: str = "openpi",
+    stage: Optional[str] = None,
+    include_value_state: bool = False,
+    fixed_value_token: float = 1.0,
+    require_pas_vf_labels: bool = False,
+    enforce_train_split: bool = False,
 ) -> Dict[str, Any]:
-    """Convert TRAJ single-arm HDF5 episodes into an OpenPi LeRobot v2 dataset directory.
+    """Convert TRAJ single-arm HDF5 episodes into an OpenPi or SmolVLA LeRobot v2 dataset directory.
 
-    Produces:
-      - `meta/info.json`
-      - `meta/tasks.jsonl`
-      - `meta/episodes.jsonl`
-      - `norm_stats.json` (ready for OpenPi `AssetsConfig`)
-      - `data/chunk-000/episode_{idx:06d}.parquet` (if `pyarrow` is installed) or `.npz` shard
+    Parameters
+    ----------
+    schema : `"openpi"` | `"smolvla"`
+        `"openpi"` preserves original slash-key columns (`observation/state`, `actions`, ...).
+        `"smolvla"` writes standard LeRobot v2 dot-key columns (`observation.images.exterior`,
+        `observation.images.wrist`, `observation.state`, `action`, ...) plus `meta/stats.json`.
+    stage : `None` | `"clean"` | `"rai"` | `"vcr"`
+        Optional RePO-VLA filtering & TSER slicing mode.
+    include_value_state : bool
+        When `True`, appends a 9th scalar value dimension `v_t` to `observation.state`:
+        fixed `fixed_value_token` (1.0) for `clean`/`rai`/`None`, or clipped `value_label[t]` for `vcr`.
     """
+    schema_key = str(schema).strip().lower()
+    if schema_key not in ("openpi", "smolvla"):
+        raise ValueError(f"Unsupported schema '{schema}'. Expected 'openpi' or 'smolvla'.")
+
     hdf5_files: List[Path] = []
     for d in input_dirs:
         hdf5_files.extend(discover_hdf5_files(d))
@@ -77,34 +141,61 @@ def export_to_openpi_lerobot(
     episodes_meta: List[Dict[str, Any]] = []
     all_states: List[np.ndarray] = []
     all_actions: List[np.ndarray] = []
+    skipped_episodes = 0
     total_frames = 0
     global_index = 0
+    ep_idx = 0
     img_shape = (224, 224, 3)
 
-    for ep_idx, fpath in enumerate(hdf5_files):
+    for fpath in hdf5_files:
         ep = load_episode_hdf5(fpath)
         attrs = ep["attrs"]
+        split = str(attrs.get("split", "train")).lower()
+        if enforce_train_split and split != "train":
+            raise ValueError(f"Refusing non-train episode {fpath} (split='{split}') during training export.")
+
+        qpos_full = np.asarray(ep["qpos"], dtype=np.float32)
+        sel = _select_episode_slice(
+            attrs=attrs,
+            total_len=int(qpos_full.shape[0]),
+            stage=stage,
+            require_pas_vf_labels=require_pas_vf_labels,
+        )
+        if sel is None:
+            skipped_episodes += 1
+            continue
+        s_lo, s_hi, slice_mode = sel
+
         prompt = str(attrs.get("instruction", attrs.get("task_id", "manipulation task")))
         if prompt not in task_to_idx:
             task_to_idx[prompt] = len(task_to_idx)
         task_index = task_to_idx[prompt]
 
-        qpos = np.asarray(ep["qpos"], dtype=np.float32)
-        joint_pos = np.asarray(ep["joint_position"], dtype=np.float32)
-        grip_pos = np.asarray(ep["gripper_position"], dtype=np.float32)
-        actions = np.asarray(ep["action"], dtype=np.float32)
-        ext_imgs = np.asarray(ep["exterior_rgb"], dtype=np.uint8)
-        wrist_imgs = np.asarray(ep["wrist_rgb"], dtype=np.uint8)
-        val_labels = np.asarray(ep["value_label"], dtype=np.float32)
+        qpos = qpos_full[s_lo:s_hi]
+        joint_pos = np.asarray(ep["joint_position"], dtype=np.float32)[s_lo:s_hi]
+        grip_pos = np.asarray(ep["gripper_position"], dtype=np.float32)[s_lo:s_hi]
+        actions = np.asarray(ep["action"], dtype=np.float32)[s_lo:s_hi]
+        ext_imgs = np.asarray(ep["exterior_rgb"], dtype=np.uint8)[s_lo:s_hi]
+        wrist_imgs = np.asarray(ep["wrist_rgb"], dtype=np.uint8)[s_lo:s_hi]
+        val_labels = np.asarray(ep["value_label"], dtype=np.float32)[s_lo:s_hi]
         pas_prog = (
-            np.asarray(ep["pas_vf_progress"], dtype=np.float32)
+            np.asarray(ep["pas_vf_progress"], dtype=np.float32)[s_lo:s_hi]
             if "pas_vf_progress" in ep
             else val_labels.copy()
         )
         img_shape = tuple(int(x) for x in ext_imgs.shape[1:4])
-
         n_steps = int(qpos.shape[0])
-        all_states.append(qpos)
+
+        if include_value_state:
+            if stage is not None and str(stage).strip().lower() == "vcr":
+                v_col = np.clip(val_labels, 0.0, 1.0).reshape(n_steps, 1).astype(np.float32)
+            else:
+                v_col = np.full((n_steps, 1), float(fixed_value_token), dtype=np.float32)
+            state_out = np.concatenate([qpos, v_col], axis=-1).astype(np.float32)
+        else:
+            state_out = qpos.astype(np.float32)
+
+        all_states.append(state_out)
         all_actions.append(actions)
 
         frame_indices = np.arange(n_steps, dtype=np.int64)
@@ -116,8 +207,30 @@ def export_to_openpi_lerobot(
         next_done[-1] = True
 
         if has_pyarrow:
-            table = pa.table(
-                {
+            if schema_key == "smolvla":
+                table_dict = {
+                    "observation.images.exterior": [
+                        {"bytes": _encode_png_bytes(ext_imgs[t]), "path": f"frame_{t:06d}_ext.png"}
+                        for t in range(n_steps)
+                    ],
+                    "observation.images.wrist": [
+                        {"bytes": _encode_png_bytes(wrist_imgs[t]), "path": f"frame_{t:06d}_wrist.png"}
+                        for t in range(n_steps)
+                    ],
+                    "observation.state": [state_out[t].tolist() for t in range(n_steps)],
+                    "action": [actions[t].tolist() for t in range(n_steps)],
+                    "value_label": val_labels.tolist(),
+                    "pas_vf_progress": pas_prog.tolist(),
+                    "task": [prompt] * n_steps,
+                    "timestamp": timestamps.tolist(),
+                    "frame_index": frame_indices.tolist(),
+                    "episode_index": ep_indices.tolist(),
+                    "index": global_indices.tolist(),
+                    "task_index": task_indices.tolist(),
+                    "next.done": next_done.tolist(),
+                }
+            else:
+                table_dict = {
                     "observation/exterior_image_1_left": [
                         {"bytes": _encode_png_bytes(ext_imgs[t]), "path": f"frame_{t:06d}_ext.png"}
                         for t in range(n_steps)
@@ -128,7 +241,7 @@ def export_to_openpi_lerobot(
                     ],
                     "observation/joint_position": [joint_pos[t].tolist() for t in range(n_steps)],
                     "observation/gripper_position": [grip_pos[t].tolist() for t in range(n_steps)],
-                    "observation/state": [qpos[t].tolist() for t in range(n_steps)],
+                    "observation/state": [state_out[t].tolist() for t in range(n_steps)],
                     "actions": [actions[t].tolist() for t in range(n_steps)],
                     "value_label": val_labels.tolist(),
                     "pas_vf_progress": pas_prog.tolist(),
@@ -140,8 +253,7 @@ def export_to_openpi_lerobot(
                     "task_index": task_indices.tolist(),
                     "next.done": next_done.tolist(),
                 }
-            )
-            pq.write_table(table, chunk_dir / f"episode_{ep_idx:06d}.parquet")
+            pq.write_table(pa.table(table_dict), chunk_dir / f"episode_{ep_idx:06d}.parquet")
         else:
             np.savez_compressed(
                 chunk_dir / f"episode_{ep_idx:06d}.npz",
@@ -149,7 +261,7 @@ def export_to_openpi_lerobot(
                 wrist_image_left=wrist_imgs,
                 joint_position=joint_pos,
                 gripper_position=grip_pos,
-                state=qpos,
+                state=state_out,
                 actions=actions,
                 value_label=val_labels,
                 pas_vf_progress=pas_prog,
@@ -167,14 +279,22 @@ def export_to_openpi_lerobot(
                 "tasks": [prompt],
                 "length": n_steps,
                 "seed": int(attrs.get("seed", -1)),
-                "split": str(attrs.get("split", "train")),
+                "split": split,
                 "category": str(attrs.get("category", "")),
                 "contains_recovery": bool(attrs.get("contains_recovery", False)),
                 "recovery_start_frame": int(attrs.get("recovery_start_frame", -1)),
+                "slice_mode": slice_mode,
+                "slice_range": [s_lo, s_hi],
             }
         )
         total_frames += n_steps
         global_index += n_steps
+        ep_idx += 1
+
+    if not episodes_meta:
+        raise ValueError(f"No episodes remained after stage='{stage}' filtering from {list(input_dirs)}.")
+
+    state_dim = 9 if include_value_state else 8
 
     with open(meta_dir / "tasks.jsonl", "w", encoding="utf-8") as f:
         for prompt, idx in sorted(task_to_idx.items(), key=lambda kv: kv[1]):
@@ -185,9 +305,33 @@ def export_to_openpi_lerobot(
             f.write(json.dumps(item) + "\n")
 
     shard_ext = "parquet" if has_pyarrow else "npz"
+    if schema_key == "smolvla":
+        features = {
+            "observation.images.exterior": {"dtype": "image", "shape": list(img_shape), "names": ["height", "width", "channel"]},
+            "observation.images.wrist": {"dtype": "image", "shape": list(img_shape), "names": ["height", "width", "channel"]},
+            "observation.state": {"dtype": "float32", "shape": [state_dim]},
+            "action": {"dtype": "float32", "shape": [8]},
+            "value_label": {"dtype": "float32", "shape": [1]},
+            "pas_vf_progress": {"dtype": "float32", "shape": [1]},
+        }
+    else:
+        features = {
+            "observation/exterior_image_1_left": {"dtype": "image", "shape": list(img_shape)},
+            "observation/wrist_image_left": {"dtype": "image", "shape": list(img_shape)},
+            "observation/joint_position": {"dtype": "float32", "shape": [7]},
+            "observation/gripper_position": {"dtype": "float32", "shape": [1]},
+            "observation/state": {"dtype": "float32", "shape": [state_dim]},
+            "actions": {"dtype": "float32", "shape": [8]},
+            "value_label": {"dtype": "float32", "shape": [1]},
+            "pas_vf_progress": {"dtype": "float32", "shape": [1]},
+        }
+
     info_doc = {
         "codebase_version": "v2.0",
         "repo_id": repo_id,
+        "schema": schema_key,
+        "stage": stage or "all",
+        "include_value_state": bool(include_value_state),
         "robot_type": "panda_wristcam",
         "fps": int(fps),
         "total_episodes": len(episodes_meta),
@@ -195,16 +339,7 @@ def export_to_openpi_lerobot(
         "total_tasks": len(task_to_idx),
         "chunks_size": 1000,
         "data_path": f"data/chunk-{{episode_chunk:03d}}/episode_{{episode_index:06d}}.{shard_ext}",
-        "features": {
-            "observation/exterior_image_1_left": {"dtype": "image", "shape": list(img_shape)},
-            "observation/wrist_image_left": {"dtype": "image", "shape": list(img_shape)},
-            "observation/joint_position": {"dtype": "float32", "shape": [7]},
-            "observation/gripper_position": {"dtype": "float32", "shape": [1]},
-            "observation/state": {"dtype": "float32", "shape": [8]},
-            "actions": {"dtype": "float32", "shape": [8]},
-            "value_label": {"dtype": "float32", "shape": [1]},
-            "pas_vf_progress": {"dtype": "float32", "shape": [1]},
-        },
+        "features": features,
     }
     with open(meta_dir / "info.json", "w", encoding="utf-8") as f:
         json.dump(info_doc, f, indent=2)
@@ -215,10 +350,22 @@ def export_to_openpi_lerobot(
     with open(out_root / "norm_stats.json", "w", encoding="utf-8") as f:
         json.dump(norm_stats, f, indent=2)
 
+    if schema_key == "smolvla":
+        smol_stats = {
+            "observation.state": norm_stats["norm_stats"]["state"],
+            "action": norm_stats["norm_stats"]["actions"],
+        }
+        with open(meta_dir / "stats.json", "w", encoding="utf-8") as f:
+            json.dump(smol_stats, f, indent=2)
+
     return {
         "output_dir": str(out_root),
         "repo_id": repo_id,
+        "schema": schema_key,
+        "stage": stage or "all",
+        "state_dim": state_dim,
         "format": shard_ext,
         "total_episodes": len(episodes_meta),
+        "skipped_episodes": skipped_episodes,
         "total_frames": total_frames,
     }
