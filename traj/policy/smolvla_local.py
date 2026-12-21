@@ -47,21 +47,24 @@ def encode_smolvla_obs(
     }
 
 
-def _import_smolvla_policy_cls() -> Any:
-    """Import `SmolVLAPolicy` across LeRobot 0.2 / 0.3 / 0.4 package layouts."""
-    for mod_path in (
-        "lerobot.policies.smolvla.modeling_smolvla",
-        "lerobot.common.policies.smolvla.modeling_smolvla",
-    ):
+def _import_smolvla_classes() -> tuple[Any, Any]:
+    """Import `SmolVLAConfig` and `SmolVLAPolicy` across LeRobot package layouts."""
+    for base in ("lerobot.policies.smolvla", "lerobot.common.policies.smolvla"):
         try:
-            mod = __import__(mod_path, fromlist=["SmolVLAPolicy"])
-            return getattr(mod, "SmolVLAPolicy")
+            cfg_mod = __import__(f"{base}.configuration_smolvla", fromlist=["SmolVLAConfig"])
+            pol_mod = __import__(f"{base}.modeling_smolvla", fromlist=["SmolVLAPolicy"])
+            return getattr(cfg_mod, "SmolVLAConfig"), getattr(pol_mod, "SmolVLAPolicy")
         except ImportError:
             continue
     raise ImportError(
-        "Could not import SmolVLAPolicy from lerobot. Install LeRobot with SmolVLA support: "
+        "Could not import SmolVLA from lerobot. Install LeRobot with SmolVLA support: "
         "`pip install 'lerobot[smolvla]'`."
     )
+
+
+def _import_smolvla_policy_cls() -> Any:
+    """Backward-compatible helper returning `SmolVLAPolicy`."""
+    return _import_smolvla_classes()[1]
 
 
 class SmolVLALocalPolicy(SingleArmPolicy):
@@ -75,6 +78,7 @@ class SmolVLALocalPolicy(SingleArmPolicy):
         use_value_state: bool = True,
         device: str = "auto",
         use_bf16: bool = True,
+        stats_path: Optional[str] = None,
         policy_obj: Any = None,
     ) -> None:
         super().__init__(
@@ -88,6 +92,9 @@ class SmolVLALocalPolicy(SingleArmPolicy):
         self.use_bf16 = bool(use_bf16)
         self._policy: Any = policy_obj
         self._resolved_device: Optional[str] = None
+        self.stats_path = stats_path
+        self._stats: Optional[Dict[str, Any]] = None
+        self._tokenizer: Any = None
 
     def _resolve_device(self) -> str:
         if self._resolved_device is not None:
@@ -108,13 +115,44 @@ class SmolVLALocalPolicy(SingleArmPolicy):
             return self._policy
         import torch
 
-        SmolVLAPolicy = _import_smolvla_policy_cls()
+        import os
+
+        SmolVLAConfig, SmolVLAPolicy = _import_smolvla_classes()
         dev = self._resolve_device()
-        policy = SmolVLAPolicy.from_pretrained(self.checkpoint_dir)
+        config = SmolVLAConfig.from_pretrained(self.checkpoint_dir)
+        vlm_dir = os.environ.get("SMOLVLM2_MODEL_DIR")
+        if vlm_dir and os.path.isdir(vlm_dir) and hasattr(config, "vlm_model_name"):
+            config.vlm_model_name = vlm_dir
+        policy = SmolVLAPolicy.from_pretrained(self.checkpoint_dir, config=config)
         policy.eval()
         policy.to(dev)
         self._policy = policy
+        self._load_aux()
         return self._policy
+
+    def _load_aux(self) -> None:
+        import json
+        from pathlib import Path
+
+        if self._stats is None:
+            stats_file = (
+                Path(self.stats_path)
+                if self.stats_path
+                else Path(self.checkpoint_dir) / "smolvla_norm_stats.json"
+            )
+            if stats_file.is_file():
+                self._stats = json.loads(stats_file.read_text(encoding="utf-8"))
+        if self._tokenizer is None:
+            tok = None
+            try:
+                tok = self._policy.model.vlm_with_expert.processor.tokenizer
+            except Exception:
+                tok = None
+            if tok is None:
+                from transformers import AutoTokenizer
+
+                tok = AutoTokenizer.from_pretrained(self._policy.config.vlm_model_name)
+            self._tokenizer = tok
 
     def reset(self) -> None:
         if self._policy is not None and hasattr(self._policy, "reset"):
@@ -149,6 +187,34 @@ class SmolVLALocalPolicy(SingleArmPolicy):
             else:
                 batch[k] = v
 
+        # Normalize state with the training dataset statistics (PAS-VF MEAN_STD pipeline).
+        stats = self._stats or {}
+        if stats.get("observation.state") and "observation.state" in batch:
+            st = stats["observation.state"]
+            mean = torch.tensor(st["mean"], dtype=torch.float32, device=dev)
+            std = torch.tensor(st["std"], dtype=torch.float32, device=dev).clamp_min(1e-6)
+            batch["observation.state"] = (batch["observation.state"] - mean) / std
+
+        # Tokenize the task string exactly as LeRobot's TokenizerProcessorStep does.
+        task = batch_np.get("task", [self.instruction])
+        batch.pop("task", None)
+        tasks = task if isinstance(task, (list, tuple)) else [task]
+        tasks = [t if str(t).endswith("\n") else f"{t}\n" for t in tasks]
+        config = getattr(policy, "config", None)
+        max_len = int(getattr(config, "tokenizer_max_length", 48) or 48)
+        padding = str(getattr(config, "pad_language_to", "max_length") or "max_length")
+        if self._tokenizer is not None:
+            tok_out = self._tokenizer(
+                tasks,
+                max_length=max_len,
+                truncation=True,
+                padding=padding,
+                padding_side="right",
+                return_tensors="pt",
+            )
+            batch["observation.language.tokens"] = tok_out["input_ids"].to(dev)
+            batch["observation.language.attention_mask"] = tok_out["attention_mask"].to(dev).to(torch.bool)
+
         use_amp = self.use_bf16 and dev.startswith("cuda") and torch.cuda.is_bf16_supported()
         with torch.inference_mode():
             ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16) if use_amp else torch.no_grad()
@@ -163,4 +229,10 @@ class SmolVLALocalPolicy(SingleArmPolicy):
             arr = arr[0]
         if arr.ndim == 1:
             arr = arr[None, :]
+        if stats.get("action"):
+            at = stats["action"]
+            mean = np.asarray(at["mean"], dtype=np.float32)
+            std = np.maximum(np.asarray(at["std"], dtype=np.float32), 1e-6)
+            if arr.shape[-1] == mean.shape[0]:
+                arr = arr * std + mean
         return arr[:, :8].astype(np.float32)

@@ -177,7 +177,15 @@ def export_to_openpi_lerobot(
         actions = np.asarray(ep["action"], dtype=np.float32)[s_lo:s_hi]
         ext_imgs = np.asarray(ep["exterior_rgb"], dtype=np.uint8)[s_lo:s_hi]
         wrist_imgs = np.asarray(ep["wrist_rgb"], dtype=np.uint8)[s_lo:s_hi]
-        val_labels = np.asarray(ep["value_label"], dtype=np.float32)[s_lo:s_hi]
+        if "value_label" in ep:
+            val_labels = np.asarray(ep["value_label"], dtype=np.float32)[s_lo:s_hi]
+        else:
+            # Clean / RAI stages do not condition on PAS-VF labels (fixed v_t=1.0).
+            if stage is not None and str(stage).strip().lower() == "vcr":
+                raise ValueError(
+                    f"Stage II VCR export requires `value_label` in {fpath}; run `traj infer-value` first."
+                )
+            val_labels = np.zeros(int(qpos_full.shape[0]), dtype=np.float32)[s_lo:s_hi]
         pas_prog = (
             np.asarray(ep["pas_vf_progress"], dtype=np.float32)[s_lo:s_hi]
             if "pas_vf_progress" in ep

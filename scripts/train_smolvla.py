@@ -223,6 +223,7 @@ def _run_subprocess_eval(
         sim_backend,
         "--output-root",
         str(eval_out),
+        "--no-video",
         "--run-tag",
         f"step_{step:06d}",
     ]
@@ -288,14 +289,62 @@ def main(argv: Optional[List[str]] = None) -> int:
         drop_last=True,
     )
 
-    _, SmolVLAPolicy = _import_smolvla()
+    SmolVLAConfig, SmolVLAPolicy = _import_smolvla()
     load_path = args.init_from or args.pretrained
-    policy = SmolVLAPolicy.from_pretrained(load_path)
-    if hasattr(policy, "config"):
-        if hasattr(policy.config, "freeze_vision_encoder"):
-            policy.config.freeze_vision_encoder = True
-        if hasattr(policy.config, "train_expert_only"):
-            policy.config.train_expert_only = not args.use_vlm_lora
+    config = SmolVLAConfig.from_pretrained(load_path)
+    import os
+
+    vlm_dir = os.environ.get("SMOLVLM2_MODEL_DIR")
+    if vlm_dir and os.path.isdir(vlm_dir) and hasattr(config, "vlm_model_name"):
+        config.vlm_model_name = vlm_dir
+    from lerobot.datasets.utils import dataset_to_policy_features
+
+    policy_features = dataset_to_policy_features(ds.info["features"])
+    config.input_features = {k: v for k, v in policy_features.items() if k != "action"}
+    config.output_features = {k: v for k, v in policy_features.items() if k == "action"}
+    config.freeze_vision_encoder = True
+    # Keep the VLM frozen; optional PEFT LoRA adds trainable adapters on top.
+    config.train_expert_only = True
+    if hasattr(config, "device"):
+        config.device = device
+    policy = SmolVLAPolicy.from_pretrained(load_path, config=config)
+    tokenizer = None
+    try:
+        tokenizer = policy.model.vlm_with_expert.processor.tokenizer
+    except Exception:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(config.vlm_model_name)
+    max_lang_len = int(getattr(config, "tokenizer_max_length", 48) or 48)
+    lang_padding = str(getattr(config, "pad_language_to", "max_length") or "max_length")
+
+    def _normalize_training_batch(batch: Dict[str, Any]) -> Dict[str, Any]:
+        state_stats = ds.stats["observation.state"]
+        action_stats = ds.stats["action"]
+        mean_s = torch.tensor(state_stats["mean"], dtype=torch.float32, device=device)
+        std_s = torch.tensor(state_stats["std"], dtype=torch.float32, device=device).clamp_min(1e-6)
+        mean_a = torch.tensor(action_stats["mean"], dtype=torch.float32, device=device)
+        std_a = torch.tensor(action_stats["std"], dtype=torch.float32, device=device).clamp_min(1e-6)
+        batch["observation.state"] = (batch["observation.state"] - mean_s) / std_s
+        batch["action"] = (batch["action"] - mean_a) / std_a
+        tasks = batch.get("task", [])
+        if isinstance(tasks, str):
+            tasks = [tasks]
+        tasks = [t if str(t).endswith("\n") else f"{t}\n" for t in tasks]
+        tok = tokenizer(
+            tasks,
+            max_length=max_lang_len,
+            truncation=True,
+            padding=lang_padding,
+            padding_side="right",
+            return_tensors="pt",
+        )
+        batch["observation.language.tokens"] = tok["input_ids"].to(device)
+        batch["observation.language.attention_mask"] = tok["attention_mask"].to(device).to(torch.bool)
+        if "action_is_pad" in batch:
+            batch["actions_id_pad"] = batch["action_is_pad"].to(device)
+            batch["pad.time.action"] = batch["action_is_pad"].to(device)
+        return batch
 
     if args.use_vlm_lora:
         lora_params = _apply_optional_vlm_lora(policy, args.lora_r, args.lora_alpha)
@@ -337,6 +386,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             for k, v in list(batch.items()):
                 if torch.is_tensor(v):
                     batch[k] = v.to(device, non_blocking=True)
+            batch = _normalize_training_batch(batch)
             ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16) if use_bf16 else torch.enable_grad()
             with ctx:
                 out = policy.forward(batch)
@@ -368,6 +418,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             backup = ema.apply_to(policy) if ema is not None else None
             policy.save_pretrained(ckpt_dir)
+            (ckpt_dir / "smolvla_norm_stats.json").write_text(
+                json.dumps(ds.stats, indent=2), encoding="utf-8"
+            )
             if ema is not None and backup is not None:
                 ema.restore(policy, backup)
             print(f"[train_smolvla] Saved EMA checkpoint -> {ckpt_dir}", flush=True)
