@@ -1,13 +1,25 @@
-"""Hard seed partition enforcement for train [3000, 4000] and eval [5000, 6000]."""
+"""Hard seed partition enforcement for train/eval splits.
+
+Default scheme: train [3000, 4000], eval [5000, 6000].
+
+Year-block scheme (set ``TRAJ_SEED_SCHEME=year_blocks`` before importing):
+train 2025/2026/2027 -> [2025000, 2027999]; eval (ID + OOD) -> [2022000, 2027999].
+Seeds are encoded as ``year * 1000 + index`` (e.g. 2025000..2025039).
+"""
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Iterator, List, Optional, Sequence, Tuple
 import numpy as np
 
 TRAIN_SEED_RANGE: Tuple[int, int] = (3000, 4000)
 EVAL_SEED_RANGE: Tuple[int, int] = (5000, 6000)
+SEED_SCHEME = os.environ.get("TRAJ_SEED_SCHEME", "").strip().lower()
+if SEED_SCHEME in {"year_blocks", "year2025", "year_2025", "year"}:
+    TRAIN_SEED_RANGE = (2025000, 2027999)
+    EVAL_SEED_RANGE = (2022000, 2027999)
 
 SPLIT_RANGES = {
     "train": TRAIN_SEED_RANGE,
@@ -36,8 +48,8 @@ def validate_seed(seed: int, split: str) -> int:
     seed_int = int(seed)
     if not (lo <= seed_int <= hi):
         raise SeedOutOfRangeError(
-            f"Seed {seed_int} violates '{split}' partition bounds [{lo}, {hi}]. "
-            "Train seeds must be in [3000, 4000] and eval seeds in [5000, 6000]."
+            f"Seed {seed_int} violates '{split}' partition bounds [{lo}, {hi}] "
+            f"(seed scheme: {SEED_SCHEME or 'default'})."
         )
     return seed_int
 

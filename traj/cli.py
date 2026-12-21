@@ -101,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ev.add_argument("--sim-backend", default="auto", choices=["auto", "maniskill", "mock"])
     p_ev.add_argument("--output-root", default="./eval_result")
     p_ev.add_argument("--no-video", action="store_true")
+    p_ev.add_argument("--no-trajectories", action="store_true", help="Do not save per-episode eval HDF5 trajectories (keep summary only)")
+    p_ev.add_argument("--allow-train-seeds", action="store_true", help="Diagnostic only: allow train seeds [3000,4000) in eval (Stage 0 overfit smoke)")
     p_ev.add_argument("--run-tag", default=None)
 
     # 4. slice
@@ -239,6 +241,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             seed_start=args.seed_start,
             seed_end=args.seed_end,
             sim_backend=args.sim_backend,
+            save_trajectories=not getattr(args, "no_trajectories", False),
             save_video=not args.no_video,
             run_tag=args.run_tag,
         )
@@ -268,7 +271,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             open_gripper_start_step=args.open_gripper_start_step,
             seed_start=args.seed_start,
             seed_end=args.seed_end,
+            allow_train_seeds=bool(getattr(args, "allow_train_seeds", False)),
             sim_backend=args.sim_backend,
+            save_trajectories=not getattr(args, "no_trajectories", False),
             save_video=not args.no_video,
             run_tag=args.run_tag,
         )

@@ -118,8 +118,12 @@ class SmolVLALocalPolicy(SingleArmPolicy):
         import os
 
         SmolVLAConfig, SmolVLAPolicy = _import_smolvla_classes()
+        from lerobot.configs.policies import PreTrainedConfig
+
         dev = self._resolve_device()
-        config = SmolVLAConfig.from_pretrained(self.checkpoint_dir)
+        config = PreTrainedConfig.from_pretrained(self.checkpoint_dir)
+        if not isinstance(config, SmolVLAConfig):
+            raise TypeError(f"Expected a SmolVLAConfig at {self.checkpoint_dir}, got {type(config)}")
         vlm_dir = os.environ.get("SMOLVLM2_MODEL_DIR")
         if vlm_dir and os.path.isdir(vlm_dir) and hasattr(config, "vlm_model_name"):
             config.vlm_model_name = vlm_dir

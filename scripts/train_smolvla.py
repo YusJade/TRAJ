@@ -224,6 +224,7 @@ def _run_subprocess_eval(
         "--output-root",
         str(eval_out),
         "--no-video",
+        "--no-trajectories",
         "--run-tag",
         f"step_{step:06d}",
     ]
@@ -290,8 +291,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     SmolVLAConfig, SmolVLAPolicy = _import_smolvla()
+    from lerobot.configs.policies import PreTrainedConfig
+
     load_path = args.init_from or args.pretrained
-    config = SmolVLAConfig.from_pretrained(load_path)
+    config = PreTrainedConfig.from_pretrained(load_path)
+    if not isinstance(config, SmolVLAConfig):
+        raise TypeError(f"Expected a SmolVLAConfig at {load_path}, got {type(config)}")
     import os
 
     vlm_dir = os.environ.get("SMOLVLM2_MODEL_DIR")

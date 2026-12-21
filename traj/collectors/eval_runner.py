@@ -27,6 +27,7 @@ def evaluate_policy(
     open_gripper_max_events: int = 1,
     seed_start: Optional[int] = None,
     seed_end: Optional[int] = None,
+    allow_train_seeds: bool = False,
     sim_backend: str = "auto",
     save_trajectories: bool = True,
     save_video: bool = True,
@@ -47,7 +48,11 @@ def evaluate_policy(
 
     task_id = canonical_task_id(task)
     task_cfg = load_task_config(task_id)
-    seed_mgr = SeedManager(split="eval", seed_start=seed_start, seed_end=seed_end)
+    seed_mgr = SeedManager(
+        split=("train" if allow_train_seeds else "eval"),
+        seed_start=seed_start,
+        seed_end=seed_end,
+    )
 
     robot_cfg = task_cfg.get("robot", {})
     grip_open_val = float(robot_cfg.get("gripper_open", 0.04))
@@ -58,7 +63,8 @@ def evaluate_policy(
     out_dir = Path(output_root) / task_id / policy.name / mode_label / tag
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    env = create_env(task_id=task_id, split="eval", backend=sim_backend, config=task_cfg)
+    env_split = "train" if allow_train_seeds else "eval"
+    env = create_env(task_id=task_id, split=env_split, backend=sim_backend, config=task_cfg)
     policy.bind_env(env)
 
     episode_results: List[Dict[str, Any]] = []

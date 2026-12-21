@@ -97,6 +97,10 @@ class VJEPA2ClipDualTower(FrozenDualTowerEncoder):
             camera_fusion=camera_fusion,
             prefix_num_frames=prefix_num_frames,
         )
+        import os
+
+        vjepa2_model_id = os.environ.get("VJEPA2_MODEL_DIR", vjepa2_model_id)
+        clip_model_id = os.environ.get("CLIP_MODEL_DIR", clip_model_id)
         import torch
         from transformers import AutoModel, AutoTokenizer, AutoVideoProcessor, CLIPTextModelWithProjection
 
