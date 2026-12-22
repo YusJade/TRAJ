@@ -159,39 +159,120 @@ fi
 
 # ----------------------------------------------------------------------
 # 2. Resolve mirrors / index URLs explicitly
+#    Precedence: env vars > config files (uv.toml / pyproject.toml / pip.conf) > --cn-mirror fallback > official default
+#    Note: --cn-mirror NEVER overrides an index already configured in env vars or config files.
 # ----------------------------------------------------------------------
+detect_config_pypi_index() {
+    python3 - "${TRAJ_ROOT}" <<'PY' 2>/dev/null || true
+import os
+import pathlib
+import sys
+
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+
+traj_root = pathlib.Path(sys.argv[1])
+
+def _pick_uv_toml(path: pathlib.Path):
+    if tomllib is None or not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    pip_tbl = data.get("pip")
+    if isinstance(pip_tbl, dict) and pip_tbl.get("index-url"):
+        return str(pip_tbl["index-url"]), f"{path} ([pip].index-url)"
+    for idx in data.get("index", []) or []:
+        if isinstance(idx, dict) and idx.get("default") and idx.get("url"):
+            return str(idx["url"]), f"{path} ([[index]] default=true)"
+    if data.get("index-url"):
+        return str(data["index-url"]), f"{path} (index-url)"
+    return None
+
+def _pick_pyproject(path: pathlib.Path):
+    if tomllib is None or not path.is_file():
+        return None
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    uv_tbl = (data.get("tool") or {}).get("uv") or {}
+    pip_tbl = uv_tbl.get("pip") or {}
+    if isinstance(pip_tbl, dict) and pip_tbl.get("index-url"):
+        return str(pip_tbl["index-url"]), f"{path} ([tool.uv.pip].index-url)"
+    for idx in uv_tbl.get("index", []) or []:
+        if isinstance(idx, dict) and idx.get("default") and idx.get("url"):
+            return str(idx["url"]), f"{path} ([[tool.uv.index]] default=true)"
+    if uv_tbl.get("index-url"):
+        return str(uv_tbl["index-url"]), f"{path} ([tool.uv].index-url)"
+    return None
+
+xdg_cfg = pathlib.Path(os.environ.get("XDG_CONFIG_HOME", pathlib.Path.home() / ".config"))
+candidates = [
+    _pick_uv_toml(traj_root / "uv.toml"),
+    _pick_uv_toml(xdg_cfg / "uv" / "uv.toml"),
+    _pick_pyproject(traj_root / "pyproject.toml"),
+]
+for hit in candidates:
+    if hit:
+        print(f"{hit[0]}|{hit[1]}")
+        sys.exit(0)
+PY
+}
+
 PYPI_MIRROR_SOURCE="official default"
 EFFECTIVE_PYPI_INDEX="https://pypi.org/simple"
+EXPLICIT_INDEX_FOR_INSTALL=""
 
-if [[ "${CN_MIRROR}" == "1" ]]; then
-    if [[ -z "${PIP_INDEX_URL}" ]]; then
-        PIP_INDEX_URL="https://mirrors.aliyun.com/pypi/simple/"
-        PYPI_MIRROR_SOURCE="--cn-mirror"
-    else
-        PYPI_MIRROR_SOURCE="PIP_INDEX_URL"
-    fi
+# 2a. Environment variables (highest priority)
+if [[ -n "${PIP_INDEX_URL}" ]]; then
     EFFECTIVE_PYPI_INDEX="${PIP_INDEX_URL}"
-    export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-elif [[ -n "${PIP_INDEX_URL}" ]]; then
-    EFFECTIVE_PYPI_INDEX="${PIP_INDEX_URL}"
+    EXPLICIT_INDEX_FOR_INSTALL="${PIP_INDEX_URL}"
     PYPI_MIRROR_SOURCE="PIP_INDEX_URL"
 elif [[ "${PACKAGE_TOOL}" == "uv" && -n "${UV_INDEX_URL:-}" ]]; then
     EFFECTIVE_PYPI_INDEX="${UV_INDEX_URL}"
+    EXPLICIT_INDEX_FOR_INSTALL="${UV_INDEX_URL}"
     PYPI_MIRROR_SOURCE="UV_INDEX_URL"
 elif [[ "${PACKAGE_TOOL}" == "uv" && -n "${UV_DEFAULT_INDEX:-}" ]]; then
     EFFECTIVE_PYPI_INDEX="${UV_DEFAULT_INDEX}"
+    EXPLICIT_INDEX_FOR_INSTALL="${UV_DEFAULT_INDEX}"
     PYPI_MIRROR_SOURCE="UV_DEFAULT_INDEX"
 else
-    PIP_CFG_INDEX="$(python3 -m pip config get global.index-url 2>/dev/null || true)"
-    if [[ -n "${PIP_CFG_INDEX}" ]]; then
-        EFFECTIVE_PYPI_INDEX="${PIP_CFG_INDEX}"
-        PYPI_MIRROR_SOURCE="pip.conf (global.index-url)"
+    # 2b. Config files: uv.toml -> ~/.config/uv/uv.toml -> pyproject.toml -> pip.conf
+    CFG_HIT="$(detect_config_pypi_index)"
+    if [[ -n "${CFG_HIT}" ]]; then
+        EFFECTIVE_PYPI_INDEX="${CFG_HIT%%|*}"
+        EXPLICIT_INDEX_FOR_INSTALL="${EFFECTIVE_PYPI_INDEX}"
+        PYPI_MIRROR_SOURCE="${CFG_HIT#*|}"
+    else
+        PIP_CFG_INDEX="$(python3 -m pip config get global.index-url 2>/dev/null || true)"
+        if [[ -n "${PIP_CFG_INDEX}" ]]; then
+            EFFECTIVE_PYPI_INDEX="${PIP_CFG_INDEX}"
+            EXPLICIT_INDEX_FOR_INSTALL="${PIP_CFG_INDEX}"
+            PYPI_MIRROR_SOURCE="pip.conf (global.index-url)"
+        fi
     fi
 fi
 
+# 2c. --cn-mirror only fills in PyPI mirror when no env/config index is set;
+#     still enables hf-mirror.com (if HF_ENDPOINT unset) and ModelScope fallback.
+if [[ "${CN_MIRROR}" == "1" ]]; then
+    if [[ -z "${EXPLICIT_INDEX_FOR_INSTALL}" ]]; then
+        EFFECTIVE_PYPI_INDEX="https://mirrors.aliyun.com/pypi/simple/"
+        EXPLICIT_INDEX_FOR_INSTALL="${EFFECTIVE_PYPI_INDEX}"
+        PYPI_MIRROR_SOURCE="--cn-mirror fallback"
+    else
+        PYPI_MIRROR_SOURCE="${PYPI_MIRROR_SOURCE} (preserved; not overridden by --cn-mirror)"
+    fi
+    export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+fi
+
 PIP_INDEX_ARGS=()
-if [[ -n "${PIP_INDEX_URL}" ]]; then
-    PIP_INDEX_ARGS=(--index-url "${PIP_INDEX_URL}")
+if [[ -n "${EXPLICIT_INDEX_FOR_INSTALL}" ]]; then
+    PIP_INDEX_ARGS=(--index-url "${EXPLICIT_INDEX_FOR_INSTALL}")
 fi
 
 CONDA_MIRROR_INFO="N/A (not using conda)"
