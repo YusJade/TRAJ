@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import time
 from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
@@ -147,7 +148,16 @@ def export_to_openpi_lerobot(
     ep_idx = 0
     img_shape = (224, 224, 3)
 
-    for fpath in hdf5_files:
+    total_files = len(hdf5_files)
+    log_every = max(1, min(25, total_files // 10 or 1))
+    t_export_start = time.monotonic()
+    print(
+        f"[export-lerobot] Starting export: {total_files} HDF5 files -> {out_root} "
+        f"(schema={schema_key}, format={'parquet' if has_pyarrow else 'npz'})",
+        flush=True,
+    )
+
+    for file_idx, fpath in enumerate(hdf5_files, start=1):
         ep = load_episode_hdf5(fpath)
         attrs = ep["attrs"]
         split = str(attrs.get("split", "train")).lower()
@@ -299,8 +309,26 @@ def export_to_openpi_lerobot(
         global_index += n_steps
         ep_idx += 1
 
+        if file_idx == 1 or file_idx % log_every == 0 or file_idx == total_files:
+            elapsed = time.monotonic() - t_export_start
+            rate = file_idx / max(elapsed, 1e-6)
+            eta = (total_files - file_idx) / max(rate, 1e-6)
+            pct = 100.0 * file_idx / float(total_files)
+            print(
+                f"[export-lerobot] {file_idx}/{total_files} ({pct:.1f}%) | "
+                f"exported={ep_idx} skipped={skipped_episodes} frames={total_frames} | "
+                f"elapsed={elapsed:.1f}s eta={eta:.1f}s",
+                flush=True,
+            )
+
     if not episodes_meta:
         raise ValueError(f"No episodes remained after stage='{stage}' filtering from {list(input_dirs)}.")
+
+    print(
+        f"[export-lerobot] Computing normalization stats & writing metadata "
+        f"({ep_idx} episodes, {total_frames} frames)...",
+        flush=True,
+    )
 
     state_dim = 9 if include_value_state else 8
 
