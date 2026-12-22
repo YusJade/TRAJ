@@ -8,6 +8,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TRAJ_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+ENV_MANAGER="${ENV_MANAGER:-auto}"   # auto | uv | conda | venv
+ENV_NAME="${ENV_NAME:-traj-smolvla}" # conda env name when using conda
 VENV_DIR="${VENV_DIR:-${TRAJ_ROOT}/.venv-smolvla}"
 PYTHON_BIN="${PYTHON_BIN:-}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
@@ -28,26 +30,32 @@ Usage: bash scripts/setup_smolvla_env.sh [OPTIONS]
 Quickly bootstrap a SmolVLA-ready environment for TRAJ on ManiSkill3.
 
 Options:
-  --venv-dir <PATH>        Target virtualenv directory (default: <TRAJ>/.venv-smolvla)
-  --python <PATH>          Reuse an existing Python interpreter (skips venv creation)
-  --python-version <VER>   Python version for new venv (default: 3.12)
+  --env-manager <auto|uv|conda|venv>
+                           Environment manager to use (default: auto -> uv > conda > venv)
+  --env-name <NAME>        Conda environment name when using conda (default: traj-smolvla)
+  --venv-dir <PATH>        Target virtualenv directory for uv/venv (default: <TRAJ>/.venv-smolvla)
+  --python <PATH>          Reuse an existing Python interpreter (skips env creation)
+  --python-version <VER>   Python version for new env (default: 3.12)
   --cuda <auto|cu124|cu121|cpu>
                            PyTorch wheel index when torch is missing (default: auto)
   --cn-mirror              Use Aliyun PyPI mirror + hf-mirror.com + ModelScope fallback
   --models-dir <PATH>      Directory for prefetched SmolVLA/SmolVLM2 weights (default: <TRAJ>/models/smolvla)
   --skip-models            Skip prefetching lerobot/smolvla_base & SmolVLM2 weights
   --skip-vulkan-check      Skip SAPIEN Vulkan GPU check
-  --dry-run                Print resolved configuration and commands without installing
+  --dry-run                Print resolved environment manager, mirrors, and plan without installing
   -h, --help               Show this help message
 
 Environment variables:
-  VENV_DIR, PYTHON_BIN, PYTHON_VERSION, CUDA_FLAVOR, CN_MIRROR=1,
-  PIP_INDEX_URL, HF_ENDPOINT, MODELS_DIR, LEROBOT_VERSION, MPLIB_VERSION
+  ENV_MANAGER, ENV_NAME, VENV_DIR, PYTHON_BIN, PYTHON_VERSION, CUDA_FLAVOR,
+  CN_MIRROR=1, PIP_INDEX_URL, UV_INDEX_URL, UV_DEFAULT_INDEX, HF_ENDPOINT,
+  MODELS_DIR, LEROBOT_VERSION, MPLIB_VERSION
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --env-manager)       ENV_MANAGER="$2"; shift 2 ;;
+        --env-name)          ENV_NAME="$2"; shift 2 ;;
         --venv-dir)          VENV_DIR="$2"; shift 2 ;;
         --python)            PYTHON_BIN="$2"; shift 2 ;;
         --python-version)    PYTHON_VERSION="$2"; shift 2 ;;
@@ -66,9 +74,119 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# ----------------------------------------------------------------------
+# 1. Resolve environment manager (uv vs conda vs venv) & installer tool
+# ----------------------------------------------------------------------
+HAS_UV=0
+UV_BIN=""
+if command -v uv >/dev/null 2>&1; then
+    HAS_UV=1
+    UV_BIN="$(command -v uv)"
+fi
+
+HAS_CONDA=0
+CONDA_BIN=""
+if command -v conda >/dev/null 2>&1; then
+    HAS_CONDA=1
+    CONDA_BIN="$(command -v conda)"
+fi
+
+SELECTED_MANAGER=""
+PACKAGE_TOOL=""
+
+if [[ -n "${PYTHON_BIN}" ]]; then
+    PY_PREFIX="$(cd "$(dirname "${PYTHON_BIN}")/.." 2>/dev/null && pwd || true)"
+    if [[ -n "${PY_PREFIX}" && -d "${PY_PREFIX}/conda-meta" ]]; then
+        SELECTED_MANAGER="conda (existing env: ${PY_PREFIX})"
+    else
+        SELECTED_MANAGER="existing-python (${PYTHON_BIN})"
+    fi
+    if [[ "${ENV_MANAGER}" == "uv" ]]; then
+        if [[ "${HAS_UV}" != "1" ]]; then
+            echo "[TRAJ][SmolVLA][ERROR] --env-manager uv requested, but 'uv' was not found on PATH." >&2
+            exit 1
+        fi
+        PACKAGE_TOOL="uv"
+    elif [[ "${ENV_MANAGER}" == "conda" || "${ENV_MANAGER}" == "venv" ]]; then
+        PACKAGE_TOOL="pip"
+    else
+        if [[ "${HAS_UV}" == "1" ]]; then
+            PACKAGE_TOOL="uv"
+        else
+            PACKAGE_TOOL="pip"
+        fi
+    fi
+else
+    case "${ENV_MANAGER}" in
+        auto)
+            if [[ "${HAS_UV}" == "1" ]]; then
+                SELECTED_MANAGER="uv"
+                PACKAGE_TOOL="uv"
+            elif [[ "${HAS_CONDA}" == "1" ]]; then
+                SELECTED_MANAGER="conda"
+                PACKAGE_TOOL="pip"
+            else
+                SELECTED_MANAGER="venv"
+                PACKAGE_TOOL="pip"
+            fi
+            ;;
+        uv)
+            if [[ "${HAS_UV}" != "1" ]]; then
+                echo "[TRAJ][SmolVLA][ERROR] --env-manager uv requested, but 'uv' was not found on PATH." >&2
+                exit 1
+            fi
+            SELECTED_MANAGER="uv"
+            PACKAGE_TOOL="uv"
+            ;;
+        conda)
+            if [[ "${HAS_CONDA}" != "1" ]]; then
+                echo "[TRAJ][SmolVLA][ERROR] --env-manager conda requested, but 'conda' was not found on PATH." >&2
+                exit 1
+            fi
+            SELECTED_MANAGER="conda"
+            PACKAGE_TOOL="$( [[ "${HAS_UV}" == "1" ]] && echo "uv" || echo "pip" )"
+            ;;
+        venv)
+            SELECTED_MANAGER="venv"
+            PACKAGE_TOOL="pip"
+            ;;
+        *)
+            echo "[TRAJ][SmolVLA][ERROR] Unsupported --env-manager '${ENV_MANAGER}'. Use auto|uv|conda|venv." >&2
+            exit 2
+            ;;
+    esac
+fi
+
+# ----------------------------------------------------------------------
+# 2. Resolve mirrors / index URLs explicitly
+# ----------------------------------------------------------------------
+PYPI_MIRROR_SOURCE="official default"
+EFFECTIVE_PYPI_INDEX="https://pypi.org/simple"
+
 if [[ "${CN_MIRROR}" == "1" ]]; then
-    PIP_INDEX_URL="${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}"
+    if [[ -z "${PIP_INDEX_URL}" ]]; then
+        PIP_INDEX_URL="https://mirrors.aliyun.com/pypi/simple/"
+        PYPI_MIRROR_SOURCE="--cn-mirror"
+    else
+        PYPI_MIRROR_SOURCE="PIP_INDEX_URL"
+    fi
+    EFFECTIVE_PYPI_INDEX="${PIP_INDEX_URL}"
     export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
+elif [[ -n "${PIP_INDEX_URL}" ]]; then
+    EFFECTIVE_PYPI_INDEX="${PIP_INDEX_URL}"
+    PYPI_MIRROR_SOURCE="PIP_INDEX_URL"
+elif [[ "${PACKAGE_TOOL}" == "uv" && -n "${UV_INDEX_URL:-}" ]]; then
+    EFFECTIVE_PYPI_INDEX="${UV_INDEX_URL}"
+    PYPI_MIRROR_SOURCE="UV_INDEX_URL"
+elif [[ "${PACKAGE_TOOL}" == "uv" && -n "${UV_DEFAULT_INDEX:-}" ]]; then
+    EFFECTIVE_PYPI_INDEX="${UV_DEFAULT_INDEX}"
+    PYPI_MIRROR_SOURCE="UV_DEFAULT_INDEX"
+else
+    PIP_CFG_INDEX="$(python3 -m pip config get global.index-url 2>/dev/null || true)"
+    if [[ -n "${PIP_CFG_INDEX}" ]]; then
+        EFFECTIVE_PYPI_INDEX="${PIP_CFG_INDEX}"
+        PYPI_MIRROR_SOURCE="pip.conf (global.index-url)"
+    fi
 fi
 
 PIP_INDEX_ARGS=()
@@ -76,16 +194,60 @@ if [[ -n "${PIP_INDEX_URL}" ]]; then
     PIP_INDEX_ARGS=(--index-url "${PIP_INDEX_URL}")
 fi
 
+CONDA_MIRROR_INFO="N/A (not using conda)"
+if [[ "${SELECTED_MANAGER}" == conda* || "${HAS_CONDA}" == "1" && "${SELECTED_MANAGER}" == conda* ]]; then
+    if [[ "${HAS_CONDA}" == "1" ]]; then
+        CONDA_CHANNELS="$(conda config --show channels 2>/dev/null | awk '/^[[:space:]]*-/{gsub(/^[[:space:]]*-[[:space:]]*/, ""); print}' | paste -sd ', ' - || true)"
+        CONDA_DEFAULT_CH="$(conda config --show default_channels 2>/dev/null | awk '/^[[:space:]]*-/{gsub(/^[[:space:]]*-[[:space:]]*/, ""); print}' | paste -sd ', ' - || true)"
+        if [[ -n "${CONDA_DEFAULT_CH}" ]]; then
+            CONDA_MIRROR_INFO="channels=[${CONDA_CHANNELS:-defaults}] | default_channels=[${CONDA_DEFAULT_CH}]"
+        else
+            CONDA_MIRROR_INFO="channels=[${CONDA_CHANNELS:-defaults}]"
+        fi
+    else
+        CONDA_MIRROR_INFO="conda binary not on PATH (using existing conda prefix)"
+    fi
+fi
+
+RESOLVED_CUDA="${CUDA_FLAVOR}"
+if [[ "${RESOLVED_CUDA}" == "auto" ]]; then
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        RESOLVED_CUDA="cu124"
+    else
+        RESOLVED_CUDA="cpu"
+    fi
+fi
+if [[ "${RESOLVED_CUDA}" == "cpu" ]]; then
+    TORCH_INDEX_URL="https://download.pytorch.org/whl/cpu"
+else
+    TORCH_INDEX_URL="https://download.pytorch.org/whl/${RESOLVED_CUDA}"
+fi
+
+EFFECTIVE_HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co (official default)}"
+MS_FALLBACK="$( [[ "${CN_MIRROR}" == "1" ]] && echo "enabled (www.modelscope.cn)" || echo "disabled" )"
+
 echo "============================================================"
-echo "[TRAJ][SmolVLA] Setup Plan"
-echo "  TRAJ_ROOT      : ${TRAJ_ROOT}"
-echo "  PYTHON_BIN     : ${PYTHON_BIN:-<create venv at ${VENV_DIR}>}"
-echo "  PYTHON_VERSION : ${PYTHON_VERSION}"
-echo "  CUDA_FLAVOR    : ${CUDA_FLAVOR}"
-echo "  CN_MIRROR      : ${CN_MIRROR} (PIP_INDEX_URL=${PIP_INDEX_URL:-default}, HF_ENDPOINT=${HF_ENDPOINT:-default})"
-echo "  LEROBOT_VER    : lerobot[smolvla]==${LEROBOT_VERSION}"
-echo "  MPLIB_VER      : mplib==${MPLIB_VERSION}"
-echo "  PREFETCH_MODELS: $((1 - SKIP_MODELS)) (MODELS_DIR=${MODELS_DIR})"
+echo "[TRAJ][SmolVLA] Environment & Mirror Summary"
+echo "  TRAJ_ROOT        : ${TRAJ_ROOT}"
+echo "  Env Manager      : ${SELECTED_MANAGER}"
+if [[ "${PACKAGE_TOOL}" == "uv" ]]; then
+    echo "  Package Installer: uv (${UV_BIN})"
+else
+    echo "  Package Installer: pip (python -m pip)"
+fi
+echo "  uv / PyPI Mirror : ${EFFECTIVE_PYPI_INDEX} (source: ${PYPI_MIRROR_SOURCE})"
+echo "  Conda Mirror     : ${CONDA_MIRROR_INFO}"
+echo "  PyTorch Index    : ${TORCH_INDEX_URL} (used only if torch is not already installed)"
+echo "  HF Model Mirror  : ${EFFECTIVE_HF_ENDPOINT} (ModelScope fallback: ${MS_FALLBACK})"
+if [[ -n "${PYTHON_BIN}" ]]; then
+    echo "  Target Python    : ${PYTHON_BIN}"
+elif [[ "${SELECTED_MANAGER}" == "conda" ]]; then
+    echo "  Target Conda Env : ${ENV_NAME} (python=${PYTHON_VERSION})"
+else
+    echo "  Target Venv Dir  : ${VENV_DIR} (python=${PYTHON_VERSION})"
+fi
+echo "  Packages         : TRAJ[sim,lerobot,dev] + mplib==${MPLIB_VERSION} + lerobot[smolvla]==${LEROBOT_VERSION} + peft"
+echo "  Prefetch Models  : $((1 - SKIP_MODELS)) (MODELS_DIR=${MODELS_DIR})"
 echo "============================================================"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
@@ -93,23 +255,33 @@ if [[ "${DRY_RUN}" == "1" ]]; then
     exit 0
 fi
 
-# 1. Prepare Python environment
-USE_UV=0
-if command -v uv >/dev/null 2>&1; then
-    USE_UV=1
-fi
-
+# ----------------------------------------------------------------------
+# 3. Prepare Python environment
+# ----------------------------------------------------------------------
+CONDA_ENV_PREFIX=""
 if [[ -n "${PYTHON_BIN}" ]]; then
     if [[ ! -x "${PYTHON_BIN}" ]]; then
         echo "[TRAJ][SmolVLA][ERROR] --python '${PYTHON_BIN}' is not executable." >&2
         exit 1
     fi
     PY="${PYTHON_BIN}"
-    echo "[TRAJ][SmolVLA] Reusing existing Python: ${PY}"
+    echo "[TRAJ][SmolVLA] Using existing Python: ${PY}"
+elif [[ "${SELECTED_MANAGER}" == "conda" ]]; then
+    echo "[TRAJ][SmolVLA] Using conda (${CONDA_BIN}) | ${CONDA_MIRROR_INFO}"
+    eval "$(conda shell.bash hook)"
+    if ! conda env list | awk '{print $1}' | grep -qx "${ENV_NAME}"; then
+        echo "[TRAJ][SmolVLA] Creating conda env '${ENV_NAME}' (python=${PYTHON_VERSION})..."
+        conda create -y -n "${ENV_NAME}" "python=${PYTHON_VERSION}"
+    else
+        echo "[TRAJ][SmolVLA] Reusing existing conda env '${ENV_NAME}'"
+    fi
+    conda activate "${ENV_NAME}"
+    CONDA_ENV_PREFIX="${CONDA_PREFIX}"
+    PY="$(command -v python)"
 else
     if [[ ! -x "${VENV_DIR}/bin/python" ]]; then
-        echo "[TRAJ][SmolVLA] Creating virtualenv at ${VENV_DIR}..."
-        if [[ "${USE_UV}" == "1" ]]; then
+        echo "[TRAJ][SmolVLA] Creating virtualenv via ${SELECTED_MANAGER} at ${VENV_DIR}..."
+        if [[ "${SELECTED_MANAGER}" == "uv" ]]; then
             uv venv --python "${PYTHON_VERSION}" "${VENV_DIR}"
         else
             python3 -m venv "${VENV_DIR}"
@@ -121,33 +293,24 @@ else
 fi
 
 pip_install() {
-    if [[ "${USE_UV}" == "1" ]]; then
+    if [[ "${PACKAGE_TOOL}" == "uv" ]]; then
         uv pip install --python "${PY}" "$@"
     else
         "${PY}" -m pip install "$@"
     fi
 }
 
-# 2. Ensure PyTorch is installed (preserve preinstalled CUDA PyTorch when present)
+echo "[TRAJ][SmolVLA] Installing packages via ${PACKAGE_TOOL} (mirror: ${EFFECTIVE_PYPI_INDEX})..."
+
+# 4. Ensure PyTorch is installed (preserve preinstalled CUDA PyTorch when present)
 if ! "${PY}" -c "import torch" >/dev/null 2>&1; then
-    if [[ "${CUDA_FLAVOR}" == "auto" ]]; then
-        if command -v nvidia-smi >/dev/null 2>&1; then
-            CUDA_FLAVOR="cu124"
-        else
-            CUDA_FLAVOR="cpu"
-        fi
-    fi
-    echo "[TRAJ][SmolVLA] Installing PyTorch (${CUDA_FLAVOR})..."
-    if [[ "${CUDA_FLAVOR}" == "cpu" ]]; then
-        pip_install --index-url https://download.pytorch.org/whl/cpu torch torchvision
-    else
-        pip_install --index-url "https://download.pytorch.org/whl/${CUDA_FLAVOR}" torch torchvision
-    fi
+    echo "[TRAJ][SmolVLA] Installing PyTorch (${RESOLVED_CUDA}) from ${TORCH_INDEX_URL}..."
+    pip_install --index-url "${TORCH_INDEX_URL}" torch torchvision
 else
     "${PY}" -c "import torch; print(f'[TRAJ][SmolVLA] Using existing torch {torch.__version__} (cuda={torch.version.cuda}, avail={torch.cuda.is_available()})')"
 fi
 
-# 3. Install TRAJ + ManiSkill/LeRobot/SmolVLA dependencies
+# 5. Install TRAJ + ManiSkill/LeRobot/SmolVLA dependencies
 echo "[TRAJ][SmolVLA] Installing TRAJ editable extras [sim,lerobot,dev]..."
 cd "${TRAJ_ROOT}"
 pip_install "${PIP_INDEX_ARGS[@]}" -e ".[sim,lerobot,dev]"
@@ -158,13 +321,13 @@ pip_install "${PIP_INDEX_ARGS[@]}" "mplib==${MPLIB_VERSION}"
 echo "[TRAJ][SmolVLA] Installing lerobot[smolvla]==${LEROBOT_VERSION} and peft..."
 pip_install "${PIP_INDEX_ARGS[@]}" "lerobot[smolvla]==${LEROBOT_VERSION}" "peft>=0.13,<1.0"
 
-# 4. Optionally prefetch SmolVLA base + SmolVLM2 backbone weights
+# 6. Optionally prefetch SmolVLA base + SmolVLM2 backbone weights
 SMOLVLA_BASE_DIR="${MODELS_DIR}/smolvla_base"
 SMOLVLM2_MODEL_DIR="${MODELS_DIR}/SmolVLM2-500M-Video-Instruct"
 
 if [[ "${SKIP_MODELS}" == "0" ]]; then
     mkdir -p "${SMOLVLA_BASE_DIR}" "${SMOLVLM2_MODEL_DIR}"
-    echo "[TRAJ][SmolVLA] Prefetching SmolVLA base & SmolVLM2 weights into ${MODELS_DIR}..."
+    echo "[TRAJ][SmolVLA] Prefetching SmolVLA base & SmolVLM2 weights (mirror: ${EFFECTIVE_HF_ENDPOINT})..."
     if ! "${PY}" - "${SMOLVLA_BASE_DIR}" "${SMOLVLM2_MODEL_DIR}" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
@@ -179,7 +342,7 @@ for repo, dest in (
 PY
     then
         if [[ "${CN_MIRROR}" == "1" ]]; then
-            echo "[TRAJ][SmolVLA] HF download failed; falling back to ModelScope..."
+            echo "[TRAJ][SmolVLA] HF download failed; falling back to ModelScope (https://www.modelscope.cn)..."
             MS1="https://www.modelscope.cn/models/lerobot/smolvla_base/resolve/master"
             MS2="https://www.modelscope.cn/models/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/resolve/master"
             for f in config.json model.safetensors policy_preprocessor.json \
@@ -199,10 +362,11 @@ PY
     fi
 fi
 
-# 5. Write .env.smolvla helper file
+# 7. Write .env.smolvla helper file
 ENV_FILE="${TRAJ_ROOT}/.env.smolvla"
 {
     echo "# Generated by scripts/setup_smolvla_env.sh on $(date -Is)"
+    echo "# Env Manager: ${SELECTED_MANAGER} | Installer: ${PACKAGE_TOOL} | PyPI Mirror: ${EFFECTIVE_PYPI_INDEX}"
     echo "export TRAJ_ROOT=\"${TRAJ_ROOT}\""
     echo "export PYTHON_BIN=\"${PY}\""
     if [[ -n "${HF_ENDPOINT:-}" ]]; then
@@ -214,13 +378,15 @@ ENV_FILE="${TRAJ_ROOT}/.env.smolvla"
     if [[ -d "${SMOLVLM2_MODEL_DIR}" && -f "${SMOLVLM2_MODEL_DIR}/config.json" ]]; then
         echo "export SMOLVLM2_MODEL_DIR=\"${SMOLVLM2_MODEL_DIR}\""
     fi
-    if [[ -z "${PYTHON_BIN}" && -f "${VENV_DIR}/bin/activate" ]]; then
+    if [[ "${SELECTED_MANAGER}" == "conda" && -n "${CONDA_ENV_PREFIX}" ]]; then
+        echo "eval \"\$(conda shell.bash hook)\" && conda activate \"${ENV_NAME}\""
+    elif [[ -z "${PYTHON_BIN}" && -f "${VENV_DIR}/bin/activate" ]]; then
         echo "source \"${VENV_DIR}/bin/activate\""
     fi
 } > "${ENV_FILE}"
 echo "[TRAJ][SmolVLA] Wrote environment helper -> ${ENV_FILE}"
 
-# 6. Self-check imports, versions, and Vulkan GPU availability
+# 8. Self-check imports, versions, and Vulkan GPU availability
 echo "[TRAJ][SmolVLA] Running verification checks..."
 "${PY}" - "${SKIP_VULKAN_CHECK}" <<'PY'
 import sys
@@ -259,6 +425,8 @@ PY
 
 echo "============================================================"
 echo "[TRAJ][SmolVLA] Setup complete!"
+echo "  Env Manager  : ${SELECTED_MANAGER} (installer: ${PACKAGE_TOOL})"
+echo "  PyPI Mirror  : ${EFFECTIVE_PYPI_INDEX}"
+echo "  Conda Mirror : ${CONDA_MIRROR_INFO}"
 echo "  Activate with: source ${ENV_FILE}"
-echo "  Quick test   : ${PY} -m traj.cli eval --task StackCube-v1 --policy-backend scripted --sim-backend mock --episodes 1 --no-video"
 echo "============================================================"
