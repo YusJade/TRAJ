@@ -36,6 +36,19 @@
 bash scripts/setup_gpu_env.sh
 ```
 
+For **SmolVLA** (ManiSkill3 + `mplib==0.2.1` + `lerobot[smolvla]==0.4.0` + `peft` + optional SmolVLA/SmolVLM2 weight prefetch):
+
+```bash
+# Default (creates .venv-smolvla and prefetches weights)
+bash scripts/setup_smolvla_env.sh
+
+# Mainland China / cloud GPU mirror + reuse existing conda Python
+bash scripts/setup_smolvla_env.sh --cn-mirror --python /root/miniconda3/envs/myconda/bin/python
+
+# Activate generated environment variables (.env.smolvla)
+source .env.smolvla
+```
+
 Or install manually:
 
 ```bash
