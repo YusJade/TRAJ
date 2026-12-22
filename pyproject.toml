@@ -34,6 +34,13 @@ pi0 = [
 lerobot = [
     "pyarrow>=14.0.0",
 ]
+smolvla = [
+    "torch>=2.1.0",
+    "torchvision>=0.16.0",
+    "mplib==0.2.1",
+    "lerobot[smolvla]==0.4.0",
+    "peft>=0.13,<1.0",
+]
 value = [
     "torch>=2.1.0",
     "transformers>=4.42.0",
