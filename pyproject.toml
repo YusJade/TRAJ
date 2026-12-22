@@ -39,7 +39,7 @@ smolvla = [
     "torchvision>=0.16.0",
     "mplib==0.2.1",
     "lerobot[smolvla]==0.4.0",
-    "peft>=0.13,<1.0",
+    "peft>=0.13,<0.18",
 ]
 value = [
     "torch>=2.1.0",
@@ -60,6 +60,15 @@ traj = "traj.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["traj*"]
+
+[tool.uv]
+environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
+override-dependencies = [
+    "mplib==0.2.1",
+    "numpy>=2.0.2,<2.3",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

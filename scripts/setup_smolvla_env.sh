@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-click SmolVLA + ManiSkill3 environment bootstrap for TRAJ.
-# - When using uv: pure native `uv sync` (NO `uv pip` compatibility commands), reading pyproject.toml / uv.toml natively.
-# - When using conda/venv/--python: standard conda/venv + python -m pip.
-# - Domestic mirror (--cn-mirror): defaults to Tsinghua TUNA PyPI mirror (https://pypi.tuna.tsinghua.edu.cn/simple)
-#   and hf-mirror.com + ModelScope fallback, without overriding any index already configured in env/config files.
+# One-click SmolVLA + ManiSkill3 environment bootstrap for TRAJ (optimized for fast cloud GPU setup).
+# - Native `uv sync` (NO `uv pip` compatibility commands), reading pyproject.toml / uv.toml natively.
+# - On Linux GPU (`--cuda auto`), pulls PyTorch CUDA wheels directly from the fast PyPI mirror instead of
+#   slow overseas `download.pytorch.org` with `--index-strategy unsafe-best-match`.
+# - With `--cn-mirror`:
+#     * Preserves any PyPI index already configured in env vars or config files (uv.toml/pyproject.toml/pip.conf).
+#     * Otherwise defaults to Tsinghua TUNA (or auto-selects fastest domestic mirror if another is >2x faster).
+#     * Prefetches SmolVLA + SmolVLM2 from ModelScope FIRST in parallel (much faster than hf-mirror), with HF fallback.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TRAJ_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -15,13 +18,14 @@ ENV_NAME="${ENV_NAME:-traj-smolvla}" # conda env name when using conda
 VENV_DIR="${VENV_DIR:-${TRAJ_ROOT}/.venv-smolvla}"
 PYTHON_BIN="${PYTHON_BIN:-}"
 PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
-CUDA_FLAVOR="${CUDA_FLAVOR:-auto}"
+CUDA_FLAVOR="${CUDA_FLAVOR:-auto}"   # auto (use PyPI CUDA wheels on GPU) | cpu | cu124 | cu121 | cu126
 CN_MIRROR="${CN_MIRROR:-0}"
-CN_PYPI_FALLBACK="https://pypi.tuna.tsinghua.edu.cn/simple"
+CN_PYPI_DEFAULT="https://pypi.tuna.tsinghua.edu.cn/simple"
 SKIP_MODELS="${SKIP_MODELS:-0}"
 SKIP_VULKAN_CHECK="${SKIP_VULKAN_CHECK:-0}"
 MODELS_DIR="${MODELS_DIR:-${TRAJ_ROOT}/models/smolvla}"
 PIP_INDEX_URL="${PIP_INDEX_URL:-}"
+VERBOSE="${VERBOSE:-0}"
 DRY_RUN=0
 
 usage() {
@@ -37,19 +41,21 @@ Options:
   --venv-dir <PATH>        Target virtualenv directory for uv/venv (default: <TRAJ>/.venv-smolvla)
   --python <PATH>          Reuse an existing Python interpreter (skips env creation; uses pip)
   --python-version <VER>   Python version for new env (default: 3.12)
-  --cuda <auto|cu124|cu121|cpu>
-                           PyTorch wheel index (default: auto -> cu124 if nvidia-smi else cpu)
-  --cn-mirror              Fallback PyPI mirror to Tsinghua TUNA (if no env/config index is set)
-                           + hf-mirror.com + ModelScope fallback
+  --cuda <auto|cpu|cu124|cu121|cu126>
+                           PyTorch wheel source (default: auto -> uses fast PyPI CUDA wheels on Linux GPU;
+                           explicit cuXXX/cpu adds download.pytorch.org/whl/<flavor>)
+  --cn-mirror              Enable domestic acceleration: Tsinghua TUNA fallback (or auto-fastest if >2x faster,
+                           never overriding env/config index) + parallel ModelScope model download + hf-mirror fallback
   --models-dir <PATH>      Directory for prefetched SmolVLA/SmolVLM2 weights (default: <TRAJ>/models/smolvla)
   --skip-models            Skip prefetching lerobot/smolvla_base & SmolVLM2 weights
   --skip-vulkan-check      Skip SAPIEN Vulkan GPU check
+  -v, --verbose            Pass -v to uv sync / pip for live network & resolution logging
   --dry-run                Print resolved environment manager, mirrors, and plan without installing
   -h, --help               Show this help message
 
 Environment variables:
   ENV_MANAGER, ENV_NAME, VENV_DIR, PYTHON_BIN, PYTHON_VERSION, CUDA_FLAVOR,
-  CN_MIRROR=1, UV_DEFAULT_INDEX, PIP_INDEX_URL, HF_ENDPOINT, MODELS_DIR
+  CN_MIRROR=1, UV_DEFAULT_INDEX, PIP_INDEX_URL, HF_ENDPOINT, MODELS_DIR, VERBOSE=1
 EOF
 }
 
@@ -65,6 +71,7 @@ while [[ $# -gt 0 ]]; do
         --models-dir)        MODELS_DIR="$2"; shift 2 ;;
         --skip-models)       SKIP_MODELS=1; shift ;;
         --skip-vulkan-check) SKIP_VULKAN_CHECK=1; shift ;;
+        -v|--verbose)        VERBOSE=1; shift ;;
         --dry-run)           DRY_RUN=1; shift ;;
         -h|--help)           usage; exit 0 ;;
         *)
@@ -74,6 +81,8 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+T_START_ALL=$(date +%s)
 
 # ----------------------------------------------------------------------
 # 1. Resolve environment manager (uv vs conda vs venv) — no `uv pip` compat
@@ -146,7 +155,7 @@ fi
 
 # ----------------------------------------------------------------------
 # 2. Resolve mirrors / index URLs explicitly
-#    Precedence: env vars > config files (uv.toml / pyproject.toml / pip.conf) > --cn-mirror fallback (Tsinghua) > official default
+#    Precedence: env vars > config files (uv.toml / pyproject.toml / pip.conf) > --cn-mirror fallback > official default
 #    Note: --cn-mirror NEVER overrides an index already configured in env vars or config files.
 # ----------------------------------------------------------------------
 detect_config_pypi_index() {
@@ -204,6 +213,49 @@ for hit in candidates:
 PY
 }
 
+select_fast_cn_pypi_mirror() {
+    # Default to Tsinghua TUNA; switch to Aliyun/USTC only if >2x faster in TTFB probe.
+    python3 - "${CN_PYPI_DEFAULT}" <<'PY' 2>/dev/null || echo "${CN_PYPI_DEFAULT}|--cn-mirror fallback (Tsinghua TUNA)"
+import concurrent.futures
+import sys
+import time
+import urllib.request
+
+default_url = sys.argv[1]
+candidates = [
+    ("Tsinghua TUNA", default_url),
+    ("Aliyun", "https://mirrors.aliyun.com/pypi/simple/"),
+    ("USTC", "https://pypi.mirrors.ustc.edu.cn/simple/"),
+]
+
+def _probe(item):
+    name, base = item
+    url = base.rstrip("/") + "/pip/"
+    t0 = time.monotonic()
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "uv-mirror-probe"})
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            if resp.status < 400:
+                return name, base, time.monotonic() - t0
+    except Exception:
+        pass
+    return name, base, 999.0
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as ex:
+    results = list(ex.map(_probe, candidates))
+
+by_name = {n: (u, dt) for n, u, dt in results}
+ts_url, ts_dt = by_name["Tsinghua TUNA"]
+best_name, best_url, best_dt = min(results, key=lambda x: x[2])
+
+summary = ", ".join(f"{n}:{dt*1000:.0f}ms" if dt < 99 else f"{n}:err" for n, _, dt in results)
+if best_dt < 99 and ts_dt > best_dt * 2.0:
+    print(f"{best_url}|--cn-mirror auto-fastest ({best_name}; probe: {summary})")
+else:
+    print(f"{ts_url}|--cn-mirror default Tsinghua TUNA (probe: {summary})")
+PY
+}
+
 PYPI_MIRROR_SOURCE="official default"
 EFFECTIVE_PYPI_INDEX="https://pypi.org/simple"
 HAS_CONFIGURED_INDEX=0
@@ -231,7 +283,6 @@ else
         EFFECTIVE_PYPI_INDEX="${CFG_HIT%%|*}"
         PYPI_MIRROR_SOURCE="${CFG_HIT#*|}"
         HAS_CONFIGURED_INDEX=1
-        # Native `uv sync` reads uv.toml / pyproject.toml automatically; for pip, pass --index-url
         if [[ "${PACKAGE_TOOL}" != "uv" ]]; then
             PIP_INDEX_ARGS=(--index-url "${EFFECTIVE_PYPI_INDEX}")
         fi
@@ -248,16 +299,17 @@ else
     fi
 fi
 
-# 2c. --cn-mirror only falls back to Tsinghua TUNA when no env/config index is set;
-#     still enables hf-mirror.com (if HF_ENDPOINT unset) and ModelScope fallback.
+# 2c. --cn-mirror only fills in PyPI mirror when no env/config index is set;
+#     also enables parallel ModelScope model downloads + hf-mirror.com fallback.
 if [[ "${CN_MIRROR}" == "1" ]]; then
     if [[ "${HAS_CONFIGURED_INDEX}" == "0" ]]; then
-        EFFECTIVE_PYPI_INDEX="${CN_PYPI_FALLBACK}"
-        PYPI_MIRROR_SOURCE="--cn-mirror fallback (Tsinghua TUNA)"
+        CN_HIT="$(select_fast_cn_pypi_mirror)"
+        EFFECTIVE_PYPI_INDEX="${CN_HIT%%|*}"
+        PYPI_MIRROR_SOURCE="${CN_HIT#*|}"
         if [[ "${PACKAGE_TOOL}" == "uv" ]]; then
-            UV_DEFAULT_INDEX_ARGS=(--default-index "${CN_PYPI_FALLBACK}")
+            UV_DEFAULT_INDEX_ARGS=(--default-index "${EFFECTIVE_PYPI_INDEX}")
         else
-            PIP_INDEX_ARGS=(--index-url "${CN_PYPI_FALLBACK}")
+            PIP_INDEX_ARGS=(--index-url "${EFFECTIVE_PYPI_INDEX}")
         fi
     else
         PYPI_MIRROR_SOURCE="${PYPI_MIRROR_SOURCE} (preserved; not overridden by --cn-mirror)"
@@ -280,22 +332,32 @@ if [[ "${SELECTED_MANAGER}" == conda* ]]; then
     fi
 fi
 
-RESOLVED_CUDA="${CUDA_FLAVOR}"
-if [[ "${RESOLVED_CUDA}" == "auto" ]]; then
+# PyTorch wheel index strategy:
+# On Linux GPU (`--cuda auto`), standard PyPI wheels ALREADY include CUDA 12.x support and download
+# directly from the fast domestic PyPI mirror — avoiding slow overseas download.pytorch.org queries.
+UV_TORCH_INDEX_ARGS=()
+TORCH_INDEX_DESC=""
+TORCH_PIP_INDEX_URL=""
+
+if [[ "${CUDA_FLAVOR}" == "auto" ]]; then
     if command -v nvidia-smi >/dev/null 2>&1; then
-        RESOLVED_CUDA="cu124"
+        TORCH_INDEX_DESC="PyPI CUDA wheels via ${EFFECTIVE_PYPI_INDEX} (fast single-index mode)"
     else
-        RESOLVED_CUDA="cpu"
+        TORCH_PIP_INDEX_URL="https://download.pytorch.org/whl/cpu"
+        TORCH_INDEX_DESC="${TORCH_PIP_INDEX_URL} (CPU-only)"
+        UV_TORCH_INDEX_ARGS=(--index "pytorch=${TORCH_PIP_INDEX_URL}" --index-strategy unsafe-best-match)
     fi
-fi
-if [[ "${RESOLVED_CUDA}" == "cpu" ]]; then
-    TORCH_INDEX_URL="https://download.pytorch.org/whl/cpu"
 else
-    TORCH_INDEX_URL="https://download.pytorch.org/whl/${RESOLVED_CUDA}"
+    TORCH_PIP_INDEX_URL="https://download.pytorch.org/whl/${CUDA_FLAVOR}"
+    TORCH_INDEX_DESC="${TORCH_PIP_INDEX_URL} (explicit --cuda ${CUDA_FLAVOR})"
+    UV_TORCH_INDEX_ARGS=(--index "pytorch=${TORCH_PIP_INDEX_URL}" --index-strategy unsafe-best-match)
 fi
 
-EFFECTIVE_HF_ENDPOINT="${HF_ENDPOINT:-https://huggingface.co (official default)}"
-MS_FALLBACK="$( [[ "${CN_MIRROR}" == "1" ]] && echo "enabled (www.modelscope.cn)" || echo "disabled" )"
+if [[ "${CN_MIRROR}" == "1" ]]; then
+    MODEL_SOURCE_DESC="ModelScope parallel (https://www.modelscope.cn) -> fallback ${HF_ENDPOINT}"
+else
+    MODEL_SOURCE_DESC="${HF_ENDPOINT:-https://huggingface.co (official default)}"
+fi
 
 echo "============================================================"
 echo "[TRAJ][SmolVLA] Environment & Mirror Summary"
@@ -308,8 +370,8 @@ else
 fi
 echo "  uv / PyPI Mirror : ${EFFECTIVE_PYPI_INDEX} (source: ${PYPI_MIRROR_SOURCE})"
 echo "  Conda Mirror     : ${CONDA_MIRROR_INFO}"
-echo "  PyTorch Index    : ${TORCH_INDEX_URL}"
-echo "  HF Model Mirror  : ${EFFECTIVE_HF_ENDPOINT} (ModelScope fallback: ${MS_FALLBACK})"
+echo "  PyTorch Source   : ${TORCH_INDEX_DESC}"
+echo "  Model Source     : ${MODEL_SOURCE_DESC}"
 if [[ -n "${PYTHON_BIN}" ]]; then
     echo "  Target Python    : ${PYTHON_BIN}"
 elif [[ "${SELECTED_MANAGER}" == "conda" ]]; then
@@ -319,6 +381,7 @@ else
 fi
 echo "  Extras           : [sim,lerobot,smolvla,dev]"
 echo "  Prefetch Models  : $((1 - SKIP_MODELS)) (MODELS_DIR=${MODELS_DIR})"
+echo "  Verbose          : ${VERBOSE}"
 echo "============================================================"
 
 if [[ "${DRY_RUN}" == "1" ]]; then
@@ -331,9 +394,30 @@ fi
 # ----------------------------------------------------------------------
 cd "${TRAJ_ROOT}"
 CONDA_ENV_PREFIX=""
+T_SYNC_START=$(date +%s)
 
 if [[ "${SELECTED_MANAGER}" == "uv" ]]; then
-    echo "[TRAJ][SmolVLA] Syncing environment via native 'uv sync' (mirror: ${EFFECTIVE_PYPI_INDEX})..."
+    CPU_CORES="$(nproc 2>/dev/null || echo 8)"
+    # University mirrors (*.edu.cn) enforce strict per-IP concurrency limits (HTTP 429);
+    # commercial CDNs handle high concurrency cleanly.
+    if [[ -z "${UV_CONCURRENT_DOWNLOADS:-}" ]]; then
+        if [[ "${EFFECTIVE_PYPI_INDEX}" == *".edu.cn"* ]]; then
+            export UV_CONCURRENT_DOWNLOADS=4
+        else
+            export UV_CONCURRENT_DOWNLOADS=16
+        fi
+    fi
+    export UV_CONCURRENT_INSTALLS="${UV_CONCURRENT_INSTALLS:-${CPU_CORES}}"
+    export UV_HTTP_TIMEOUT="${UV_HTTP_TIMEOUT:-300}"
+    export UV_HTTP_RETRIES="${UV_HTTP_RETRIES:-5}"
+    export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
+
+    UV_VERBOSE_ARGS=()
+    if [[ "${VERBOSE}" == "1" ]]; then
+        UV_VERBOSE_ARGS=(-v)
+    fi
+
+    echo "[TRAJ][SmolVLA] Syncing environment via native 'uv sync' (mirror: ${EFFECTIVE_PYPI_INDEX}, downloads=${UV_CONCURRENT_DOWNLOADS}, installs=${UV_CONCURRENT_INSTALLS})..."
     UV_PROJECT_ENVIRONMENT="${VENV_DIR}" uv sync \
         --python "${PYTHON_VERSION}" \
         --extra sim \
@@ -341,8 +425,8 @@ if [[ "${SELECTED_MANAGER}" == "uv" ]]; then
         --extra smolvla \
         --extra dev \
         "${UV_DEFAULT_INDEX_ARGS[@]}" \
-        --index "pytorch=${TORCH_INDEX_URL}" \
-        --index-strategy unsafe-best-match
+        "${UV_TORCH_INDEX_ARGS[@]}" \
+        "${UV_VERBOSE_ARGS[@]}"
     PY="${VENV_DIR}/bin/python"
 else
     if [[ -n "${PYTHON_BIN}" ]]; then
@@ -374,15 +458,21 @@ else
         PY="${VENV_DIR}/bin/python"
     fi
 
-    echo "[TRAJ][SmolVLA] Installing packages via pip (mirror: ${EFFECTIVE_PYPI_INDEX})..."
-    if ! "${PY}" -c "import torch" >/dev/null 2>&1; then
-        echo "[TRAJ][SmolVLA] Installing PyTorch (${RESOLVED_CUDA}) from ${TORCH_INDEX_URL}..."
-        "${PY}" -m pip install --index-url "${TORCH_INDEX_URL}" torch torchvision
-    else
-        "${PY}" -c "import torch; print(f'[TRAJ][SmolVLA] Using existing torch {torch.__version__} (cuda={torch.version.cuda}, avail={torch.cuda.is_available()})')"
+    PIP_VERBOSE_ARGS=()
+    if [[ "${VERBOSE}" == "1" ]]; then
+        PIP_VERBOSE_ARGS=(-v)
     fi
-    "${PY}" -m pip install "${PIP_INDEX_ARGS[@]}" -e ".[sim,lerobot,smolvla,dev]"
+
+    echo "[TRAJ][SmolVLA] Installing packages via pip (mirror: ${EFFECTIVE_PYPI_INDEX})..."
+    if [[ -n "${TORCH_PIP_INDEX_URL}" ]] && ! "${PY}" -c "import torch" >/dev/null 2>&1; then
+        echo "[TRAJ][SmolVLA] Installing PyTorch from ${TORCH_PIP_INDEX_URL}..."
+        "${PY}" -m pip install "${PIP_VERBOSE_ARGS[@]}" --index-url "${TORCH_PIP_INDEX_URL}" torch torchvision
+    fi
+    "${PY}" -m pip install "${PIP_VERBOSE_ARGS[@]}" "${PIP_INDEX_ARGS[@]}" -e ".[sim,lerobot,smolvla,dev]"
 fi
+
+T_SYNC_END=$(date +%s)
+echo "[TRAJ][SmolVLA] Dependency sync completed in $((T_SYNC_END - T_SYNC_START))s."
 
 # ----------------------------------------------------------------------
 # 4. Optionally prefetch SmolVLA base + SmolVLM2 backbone weights
@@ -390,10 +480,64 @@ fi
 SMOLVLA_BASE_DIR="${MODELS_DIR}/smolvla_base"
 SMOLVLM2_MODEL_DIR="${MODELS_DIR}/SmolVLM2-500M-Video-Instruct"
 
-if [[ "${SKIP_MODELS}" == "0" ]]; then
-    mkdir -p "${SMOLVLA_BASE_DIR}" "${SMOLVLM2_MODEL_DIR}"
-    echo "[TRAJ][SmolVLA] Prefetching SmolVLA base & SmolVLM2 weights (mirror: ${EFFECTIVE_HF_ENDPOINT})..."
-    if ! "${PY}" - "${SMOLVLA_BASE_DIR}" "${SMOLVLM2_MODEL_DIR}" <<'PY'
+download_models_modelscope_parallel() {
+    local d1="$1"
+    local d2="$2"
+    local ms1="https://www.modelscope.cn/models/lerobot/smolvla_base/resolve/master"
+    local ms2="https://www.modelscope.cn/models/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/resolve/master"
+    local tasks=(
+        "${ms1}|${d1}|config.json"
+        "${ms1}|${d1}|model.safetensors"
+        "${ms1}|${d1}|policy_preprocessor.json"
+        "${ms1}|${d1}|policy_preprocessor_step_5_normalizer_processor.safetensors"
+        "${ms1}|${d1}|policy_postprocessor.json"
+        "${ms1}|${d1}|policy_postprocessor_step_0_unnormalizer_processor.safetensors"
+        "${ms2}|${d2}|added_tokens.json"
+        "${ms2}|${d2}|chat_template.json"
+        "${ms2}|${d2}|config.json"
+        "${ms2}|${d2}|generation_config.json"
+        "${ms2}|${d2}|merges.txt"
+        "${ms2}|${d2}|model.safetensors"
+        "${ms2}|${d2}|preprocessor_config.json"
+        "${ms2}|${d2}|processor_config.json"
+        "${ms2}|${d2}|special_tokens_map.json"
+        "${ms2}|${d2}|tokenizer.json"
+        "${ms2}|${d2}|tokenizer_config.json"
+        "${ms2}|${d2}|vocab.json"
+    )
+    local failed=0
+    local max_jobs=6
+    for t in "${tasks[@]}"; do
+        IFS='|' read -r base dest fname <<< "${t}"
+        if [[ -s "${dest}/${fname}" ]]; then
+            continue
+        fi
+        (
+            tmp="${dest}/.${fname}.part.$$"
+            if curl -fsSL --retry 3 --retry-delay 2 -o "${tmp}" "${base}/${fname}"; then
+                mv -f "${tmp}" "${dest}/${fname}"
+                sz="$(stat -c%s "${dest}/${fname}" 2>/dev/null || echo 0)"
+                echo "[TRAJ][SmolVLA] ModelScope OK: $(basename "${dest}")/${fname} (${sz} bytes)"
+            else
+                rm -f "${tmp}"
+                echo "[TRAJ][SmolVLA][WARN] ModelScope FAIL: $(basename "${dest}")/${fname}" >&2
+                exit 1
+            fi
+        ) &
+        while (( $(jobs -r | wc -l) >= max_jobs )); do
+            wait -n || failed=1
+        done
+    done
+    while (( $(jobs -r | wc -l) > 0 )); do
+        wait -n || failed=1
+    done
+    return "${failed}"
+}
+
+download_models_hf() {
+    local d1="$1"
+    local d2="$2"
+    "${PY}" - "${d1}" "${d2}" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
 
@@ -405,26 +549,23 @@ for repo, dest in (
     print(f"[TRAJ][SmolVLA] Downloading {repo} -> {dest}", flush=True)
     snapshot_download(repo_id=repo, local_dir=dest)
 PY
-    then
-        if [[ "${CN_MIRROR}" == "1" ]]; then
-            echo "[TRAJ][SmolVLA] HF download failed; falling back to ModelScope (https://www.modelscope.cn)..."
-            MS1="https://www.modelscope.cn/models/lerobot/smolvla_base/resolve/master"
-            MS2="https://www.modelscope.cn/models/HuggingFaceTB/SmolVLM2-500M-Video-Instruct/resolve/master"
-            for f in config.json model.safetensors policy_preprocessor.json \
-                policy_preprocessor_step_5_normalizer_processor.safetensors \
-                policy_postprocessor.json policy_postprocessor_step_0_unnormalizer_processor.safetensors; do
-                curl -fsSL --retry 3 --retry-delay 3 -o "${SMOLVLA_BASE_DIR}/${f}" "${MS1}/${f}"
-            done
-            for f in added_tokens.json chat_template.json config.json generation_config.json \
-                merges.txt model.safetensors preprocessor_config.json processor_config.json \
-                special_tokens_map.json tokenizer.json tokenizer_config.json vocab.json; do
-                curl -fsSL --retry 3 --retry-delay 3 -o "${SMOLVLM2_MODEL_DIR}/${f}" "${MS2}/${f}"
-            done
-        else
-            echo "[TRAJ][SmolVLA][WARN] Model prefetch failed. Re-run with --cn-mirror or --skip-models." >&2
-            exit 1
+}
+
+if [[ "${SKIP_MODELS}" == "0" ]]; then
+    T_DL_START=$(date +%s)
+    mkdir -p "${SMOLVLA_BASE_DIR}" "${SMOLVLM2_MODEL_DIR}"
+    if [[ "${CN_MIRROR}" == "1" ]]; then
+        echo "[TRAJ][SmolVLA] Prefetching SmolVLA + SmolVLM2 via parallel ModelScope (6 workers)..."
+        if ! download_models_modelscope_parallel "${SMOLVLA_BASE_DIR}" "${SMOLVLM2_MODEL_DIR}"; then
+            echo "[TRAJ][SmolVLA] ModelScope incomplete; falling back to ${HF_ENDPOINT}..."
+            download_models_hf "${SMOLVLA_BASE_DIR}" "${SMOLVLM2_MODEL_DIR}"
         fi
+    else
+        echo "[TRAJ][SmolVLA] Prefetching SmolVLA + SmolVLM2 via ${HF_ENDPOINT:-https://huggingface.co}..."
+        download_models_hf "${SMOLVLA_BASE_DIR}" "${SMOLVLM2_MODEL_DIR}"
     fi
+    T_DL_END=$(date +%s)
+    echo "[TRAJ][SmolVLA] Model prefetch completed in $((T_DL_END - T_DL_START))s."
 fi
 
 # ----------------------------------------------------------------------
@@ -492,8 +633,9 @@ if not skip_vk:
         print("         If on a cloud GPU container with ErrorIncompatibleDriver, install NVIDIA GL/Vulkan user libs matching nvidia-smi.")
 PY
 
+T_END_ALL=$(date +%s)
 echo "============================================================"
-echo "[TRAJ][SmolVLA] Setup complete!"
+echo "[TRAJ][SmolVLA] Setup complete in $((T_END_ALL - T_START_ALL))s!"
 echo "  Env Manager  : ${SELECTED_MANAGER} (installer: ${PACKAGE_TOOL})"
 echo "  PyPI Mirror  : ${EFFECTIVE_PYPI_INDEX}"
 echo "  Conda Mirror : ${CONDA_MIRROR_INFO}"
