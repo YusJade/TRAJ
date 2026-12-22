@@ -67,7 +67,12 @@ environments = [
 ]
 override-dependencies = [
     "mplib==0.2.1",
-    "numpy>=2.0.2,<2.3",
+    "numpy>=1.26.4,<2.0",
+    "scipy>=1.11,<1.16",
+    "pandas>=2.0,<3.0",
+    "pyarrow>=14.0,<20.0",
+    "opencv-python>=4.8,<4.12",
+    "opencv-python-headless>=4.8,<4.12",
 ]
 
 [tool.pytest.ini_options]
