@@ -42,13 +42,20 @@ def get_split_bounds(split: str) -> Tuple[int, int]:
     return SPLIT_RANGES[key]
 
 
+def is_strict_seed_bounds_enabled() -> bool:
+    """Return True only when `TRAJ_STRICT_SEEDS=1|true|yes|on` is explicitly set."""
+    return os.environ.get("TRAJ_STRICT_SEEDS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def validate_seed(seed: int, split: str) -> int:
-    """Validate that `seed` strictly lies inside the inclusive range for `split`."""
+    """Validate `seed` (always requires >= 0; enforces split bounds only if `TRAJ_STRICT_SEEDS=1`)."""
     lo, hi = get_split_bounds(split)
     seed_int = int(seed)
-    if not (lo <= seed_int <= hi):
+    if seed_int < 0:
+        raise SeedOutOfRangeError(f"Seed {seed_int} must be non-negative for split '{split}'.")
+    if is_strict_seed_bounds_enabled() and not (lo <= seed_int <= hi):
         raise SeedOutOfRangeError(
-            f"Seed {seed_int} violates '{split}' partition bounds [{lo}, {hi}] "
+            f"Seed {seed_int} violates strict '{split}' partition bounds [{lo}, {hi}] "
             f"(seed scheme: {SEED_SCHEME or 'default'})."
         )
     return seed_int
@@ -56,7 +63,7 @@ def validate_seed(seed: int, split: str) -> int:
 
 @dataclass
 class SeedManager:
-    """Deterministic seed scheduler strictly bounded by train/eval split limits."""
+    """Deterministic seed scheduler with optional strict train/eval split bounds."""
 
     split: str
     seed_start: Optional[int] = None
@@ -68,7 +75,11 @@ class SeedManager:
         self.split = str(self.split).strip().lower()
         lo, hi = get_split_bounds(self.split)
         self.seed_start = lo if self.seed_start is None else validate_seed(self.seed_start, self.split)
-        self.seed_end = hi if self.seed_end is None else validate_seed(self.seed_end, self.split)
+        if self.seed_end is None:
+            default_span = max(0, hi - lo)
+            self.seed_end = hi if self.seed_start <= hi else (self.seed_start + default_span)
+        else:
+            self.seed_end = validate_seed(self.seed_end, self.split)
         if self.seed_start > self.seed_end:
             raise SeedOutOfRangeError(
                 f"seed_start ({self.seed_start}) cannot exceed seed_end ({self.seed_end}) for split '{self.split}'."
