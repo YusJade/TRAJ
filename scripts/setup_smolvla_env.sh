@@ -630,7 +630,7 @@ if not skip_vk:
             print(f"    {line}")
     except Exception as exc:
         print(f"  [WARN] sapien.render Vulkan check failed: {exc}")
-        print("         If on a cloud GPU container with ErrorIncompatibleDriver, install NVIDIA GL/Vulkan user libs matching nvidia-smi.")
+        print("         Run `bash scripts/setup_nvidia_vulkan.sh` to install matching NVIDIA GL/Vulkan ICD libs.")
 PY
 
 T_END_ALL=$(date +%s)

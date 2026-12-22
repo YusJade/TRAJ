@@ -47,6 +47,9 @@ bash scripts/setup_smolvla_env.sh --cn-mirror --python /root/miniconda3/envs/myc
 
 # Activate generated environment variables (.env.smolvla)
 source .env.smolvla
+
+# If running on a cloud GPU container missing NVIDIA Vulkan ICD (ErrorIncompatibleDriver)
+bash scripts/setup_nvidia_vulkan.sh
 ```
 
 Or install manually:
