@@ -18,10 +18,25 @@ StageInterceptor = Callable[
 ]
 
 
-def compute_top_down_grasp_pose(obj_pose7: np.ndarray, z_offset: float = 0.0) -> np.ndarray:
-    """Compute top-down Panda TCP grasp pose aligned with `obj_pose7` orientation."""
+def compute_top_down_grasp_pose(
+    obj_pose7: np.ndarray,
+    z_offset: float = 0.0,
+    yaw_symmetry_fold: int = 4,
+) -> np.ndarray:
+    """Compute top-down Panda TCP grasp pose with canonicalized minimal-rotation yaw.
+
+    For 4-fold symmetric cubes (`yaw_symmetry_fold=4`), folds raw object yaw from
+    `[-pi, pi]` into `[-pi/4, pi/4]` (`[-45 deg, +45 deg]`) so wrist joint_7 never
+    exhibits multimodal 90/180/270-degree flips across nearby grasp locations.
+    """
     obj_pose7 = np.asarray(obj_pose7, dtype=np.float64)
-    rot_only = np.array([0.0, 0.0, 0.0, *obj_pose7[3:7]], dtype=np.float64)
+    qw, qx, qy, qz = [float(x) for x in obj_pose7[3:7]]
+    # Extract yaw around world Z axis
+    yaw = float(np.arctan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)))
+    if yaw_symmetry_fold >= 2:
+        period = (2.0 * np.pi) / float(yaw_symmetry_fold)
+        yaw = float(((yaw + 0.5 * period) % period) - 0.5 * period)
+    rot_only = np.array([0.0, 0.0, 0.0, np.cos(0.5 * yaw), 0.0, 0.0, np.sin(0.5 * yaw)], dtype=np.float64)
     down_only = np.array([0.0, 0.0, 0.0, *DOWN_GRASP_QUAT], dtype=np.float64)
     grasp_q = pose7_compose(rot_only, down_only)[3:7]
     pos = obj_pose7[:3].copy()

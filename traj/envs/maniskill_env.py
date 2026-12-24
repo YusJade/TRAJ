@@ -338,12 +338,24 @@ class ManiSkillSingleArmEnv(SingleArmEnvBase):
         raw_qpos = _to_numpy_unbatched(self.unwrapped.agent.robot.get_qpos()).astype(np.float64)
         mp_pose = mplib.Pose(p=target_ee_pose[:3], q=target_ee_pose[3:7])
         plan_global_fn = getattr(planner, "plan_pose", None) or planner.plan_qpos_to_pose
-        res = (
-            planner.plan_screw(mp_pose, raw_qpos, time_step=1.0 / 20.0)
-            if use_screw
-            else plan_global_fn(mp_pose, raw_qpos, time_step=1.0 / 20.0)
-        )
-        if res.get("status") != "Success" and use_screw:
+
+        # Always prefer deterministic continuous screw planning first so the redundant
+        # 7-DoF arm stays on the nearest smooth IK branch (eliminating multimodal elbow flips).
+        res = planner.plan_screw(mp_pose, raw_qpos, time_step=1.0 / 20.0)
+        if res.get("status") != "Success":
+            # Fallback: pick nearest IK solution to current/home qpos before global planning
+            try:
+                ik_status, ik_sols = planner.IK(mp_pose, raw_qpos, n_init_qpos=20)
+                if ik_status == "Success" and ik_sols is not None and len(ik_sols) > 0:
+                    home = getattr(self, "_home_qpos", raw_qpos[:7])
+                    ref_q = 0.7 * raw_qpos[:7] + 0.3 * np.asarray(home, dtype=np.float64)[:7]
+                    best_q = min(ik_sols, key=lambda q: float(np.linalg.norm(np.asarray(q)[:7] - ref_q)))
+                    plan_qpos_fn = getattr(planner, "plan_qpos", None)
+                    if plan_qpos_fn is not None:
+                        res = plan_qpos_fn([np.asarray(best_q, dtype=np.float64)], raw_qpos, time_step=1.0 / 20.0)
+            except Exception:
+                pass
+        if res.get("status") != "Success":
             res = plan_global_fn(mp_pose, raw_qpos, time_step=1.0 / 20.0)
         if res.get("status") != "Success":
             return None
