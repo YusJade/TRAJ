@@ -10,6 +10,15 @@ import numpy as np
 import yaml
 
 from ..core.seed_manager import validate_seed
+from ..core.types import (
+    build_ee_rot6d_state,
+    pose7_compose,
+    pose7_inverse,
+    quat_wxyz_to_rotmat,
+    rotmat_to_euler_xyz,
+    rotmat_to_rotvec,
+    rotvec_to_rotmat,
+)
 
 SUPPORTED_TASKS: Dict[str, str] = {
     "stackcube-v1": "StackCube-v1",
@@ -82,10 +91,80 @@ class SingleArmEnvBase(abc.ABC):
         self.config = config or load_task_config(self.task_id)
         self.instruction: str = str(self.config.get("instruction", self.task_id))
         self.max_steps: int = int(self.config.get("episode", {}).get("max_steps", 260))
-        img_cfg = self.config.get("robot", {}).get("image_size", [224, 224])
+        robot_cfg = self.config.get("robot", {})
+        self.control_mode: str = str(robot_cfg.get("control_mode", "pd_joint_pos"))
+        self.action_dim: int = 7 if self.control_mode == "pd_ee_delta_pose" else 8
+        img_cfg = robot_cfg.get("image_size", [224, 224])
         self.image_size: Tuple[int, int] = (int(img_cfg[0]), int(img_cfg[1]))
         self.current_seed: Optional[int] = None
         self.step_count: int = 0
+        self._home_ee_pose: Optional[np.ndarray] = None
+
+    def get_robot_base_pose7(self) -> np.ndarray:
+        """Return robot base 7D pose [x, y, z, qw, qx, qy, qz] in world frame."""
+        return np.array([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    def get_ee_delta_limits(self) -> Tuple[float, float]:
+        """Return (pos_upper_m, rot_upper_rad) scaling factors for normalized [-1, 1] pd_ee_delta_pose actions."""
+        return 0.1, 0.1
+
+    def get_ee_delta_rot_transpose(self) -> bool:
+        """Whether the underlying controller applies `R_xyz(delta_rot).T` (ManiSkill3 convention)."""
+        return False
+
+    def compute_ee_delta_action(
+        self,
+        target_ee_pose: np.ndarray,
+        gripper_cmd: float,
+        kp_pos: float = 1.6,
+        kp_rot: float = 1.6,
+        max_pos_step: float = 0.04,
+        max_rot_step: float = 0.08,
+    ) -> Tuple[np.ndarray, float, float]:
+        """Compute normalized 7D `pd_ee_delta_pose` action `[dx, dy, dz, drx, dry, drz, grip]` in [-1, 1].
+
+        Matches ManiSkill3 `PDEEPoseController` with `frame=root_translation:root_aligned_body_rotation`
+        and `euler_angles_to_matrix(delta_rot, 'XYZ')`:
+          p_target_base = p_curr_base + delta_pos
+          R_target_base = R_applied(delta_rot) @ R_curr_base
+        Returns `(action7, pos_err_m, rot_err_rad)`.
+        """
+        obs = self.get_obs()
+        curr_world = np.asarray(obs["ee_pose"], dtype=np.float64).reshape(7)
+        target_world = np.asarray(target_ee_pose, dtype=np.float64).reshape(7)
+
+        base_inv = pose7_inverse(self.get_robot_base_pose7())
+        curr_base = pose7_compose(base_inv, curr_world)
+        target_base = pose7_compose(base_inv, target_world)
+
+        pos_err_vec = target_base[:3] - curr_base[:3]
+        pos_err = float(np.linalg.norm(pos_err_vec))
+
+        R_curr = quat_wxyz_to_rotmat(curr_base[3:7])
+        R_target = quat_wxyz_to_rotmat(target_base[3:7])
+        R_delta = R_target @ R_curr.T
+        rotvec = rotmat_to_rotvec(R_delta)
+        rot_err = float(np.linalg.norm(rotvec))
+
+        pos_cmd = pos_err_vec * float(kp_pos)
+        pos_cmd_norm = float(np.linalg.norm(pos_cmd))
+        if pos_cmd_norm > float(max_pos_step) and pos_cmd_norm > 1e-12:
+            pos_cmd = pos_cmd * (float(max_pos_step) / pos_cmd_norm)
+
+        rotvec_cmd = rotvec * float(kp_rot)
+        rot_cmd_norm = float(np.linalg.norm(rotvec_cmd))
+        if rot_cmd_norm > float(max_rot_step) and rot_cmd_norm > 1e-12:
+            rotvec_cmd = rotvec_cmd * (float(max_rot_step) / rot_cmd_norm)
+        R_step = rotvec_to_rotmat(rotvec_cmd)
+        euler_xyz_cmd = rotmat_to_euler_xyz(R_step.T if self.get_ee_delta_rot_transpose() else R_step)
+
+        pos_limit, rot_limit = self.get_ee_delta_limits()
+        norm_pos = np.clip(pos_cmd / max(pos_limit, 1e-6), -1.0, 1.0)
+        norm_rot = np.clip(euler_xyz_cmd / max(rot_limit, 1e-6), -1.0, 1.0)
+        grip = float(np.clip(gripper_cmd, -1.0, 1.0))
+
+        act7 = np.concatenate([norm_pos, norm_rot, np.array([grip], dtype=np.float64)], axis=0).astype(np.float32)
+        return act7, pos_err, rot_err
 
     @abc.abstractmethod
     def reset(self, seed: int) -> Dict[str, Any]:
@@ -201,6 +280,7 @@ class ManiSkillSingleArmEnv(SingleArmEnvBase):
         qvel8 = np.concatenate([arm_qvel, grip_qvel])
 
         ee_pose = self._pose_to_vec7(self.unwrapped.agent.tcp.pose).astype(np.float32)
+        ee_rot6d = build_ee_rot6d_state(ee_pose, float(grip_qpos[0]))
 
         cam_container = raw_obs.get("sensor_data") or raw_obs.get("image") or {}
         ext_cam_name = self.config.get("robot", {}).get("cameras", {}).get("exterior", "base_camera")
@@ -223,6 +303,7 @@ class ManiSkillSingleArmEnv(SingleArmEnvBase):
             "joint_position": arm_qpos,
             "gripper_position": grip_qpos,
             "ee_pose": ee_pose,
+            "ee_rot6d": ee_rot6d,
             "exterior_rgb": ext_rgb,
             "wrist_rgb": wrist_rgb,
             "instruction": self.instruction,
@@ -238,12 +319,30 @@ class ManiSkillSingleArmEnv(SingleArmEnvBase):
         self._last_info = dict(info) if isinstance(info, dict) else {}
         obs = self._extract_obs(raw_obs)
         self._home_qpos = np.asarray(obs["qpos"][:7], dtype=np.float32).copy()
+        self._home_ee_pose = np.asarray(obs["ee_pose"], dtype=np.float64).copy()
         return obs
+
+    def get_robot_base_pose7(self) -> np.ndarray:
+        return self._pose_to_vec7(self.unwrapped.agent.robot.pose)
+
+    def get_ee_delta_limits(self) -> Tuple[float, float]:
+        try:
+            arm_cfg = self.unwrapped.agent.controller.controllers["arm"].config
+            pos_lim = float(np.max(np.abs(np.asarray(getattr(arm_cfg, "pos_upper", 0.1), dtype=np.float64))))
+            rot_lim = float(np.max(np.abs(np.asarray(getattr(arm_cfg, "rot_upper", 0.1), dtype=np.float64))))
+            return pos_lim, rot_lim
+        except Exception:
+            return 0.1, 0.1
+
+    def get_ee_delta_rot_transpose(self) -> bool:
+        return True
 
     def step(self, action: np.ndarray) -> Tuple[Dict[str, Any], float, bool, bool, Dict[str, Any]]:
         act = np.asarray(action, dtype=np.float32).reshape(-1)
-        if act.shape[0] != 8:
-            raise ValueError(f"Expected 8D pd_joint_pos action, got shape {act.shape}.")
+        if act.shape[0] != self.action_dim:
+            raise ValueError(
+                f"Expected {self.action_dim}D {self.control_mode} action, got shape {act.shape}."
+            )
         raw_obs, reward, terminated, truncated, info = self._env.step(act)
         self.step_count += 1
         self._last_obs_raw = raw_obs

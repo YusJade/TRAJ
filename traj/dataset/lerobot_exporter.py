@@ -9,6 +9,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence
 import numpy as np
 
+from ..core.types import build_ee_rot6d_state
 from .hdf5_io import load_episode_hdf5
 from .slicer import discover_hdf5_files
 
@@ -17,7 +18,7 @@ def _encode_png_bytes(rgb: np.ndarray) -> bytes:
     from PIL import Image
 
     buf = io.BytesIO()
-    Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(buf, format="PNG")
+    Image.fromarray(np.asarray(rgb, dtype=np.uint8)).save(buf, format="PNG", compress_level=1)
     return buf.getvalue()
 
 
@@ -99,6 +100,8 @@ def export_to_openpi_lerobot(
     fixed_value_token: float = 1.0,
     require_pas_vf_labels: bool = False,
     enforce_train_split: bool = False,
+    state_representation: str = "qpos",
+    control_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Convert TRAJ single-arm HDF5 episodes into an OpenPi or SmolVLA LeRobot v2 dataset directory.
 
@@ -111,12 +114,20 @@ def export_to_openpi_lerobot(
     stage : `None` | `"clean"` | `"rai"` | `"vcr"`
         Optional RePO-VLA filtering & TSER slicing mode.
     include_value_state : bool
-        When `True`, appends a 9th scalar value dimension `v_t` to `observation.state`:
+        When `True`, appends a scalar value dimension `v_t` to `observation.state`:
         fixed `fixed_value_token` (1.0) for `clean`/`rai`/`None`, or clipped `value_label[t]` for `vcr`.
+    state_representation : `"qpos"` | `"ee_rot6d"`
+        `"qpos"` uses 8D `[q1..q7, gripper_pos]` (+1D value = 9D).
+        `"ee_rot6d"` uses 10D continuous `[tcp_x, tcp_y, tcp_z, rot6d(6), gripper_pos]` (+1D value = 11D).
     """
     schema_key = str(schema).strip().lower()
     if schema_key not in ("openpi", "smolvla"):
         raise ValueError(f"Unsupported schema '{schema}'. Expected 'openpi' or 'smolvla'.")
+    state_rep_key = str(state_representation or "qpos").strip().lower()
+    if state_rep_key not in ("qpos", "ee_rot6d"):
+        raise ValueError(
+            f"Unsupported state_representation '{state_representation}'. Expected 'qpos' or 'ee_rot6d'."
+        )
 
     hdf5_files: List[Path] = []
     for d in input_dirs:
@@ -184,6 +195,7 @@ def export_to_openpi_lerobot(
         qpos = qpos_full[s_lo:s_hi]
         joint_pos = np.asarray(ep["joint_position"], dtype=np.float32)[s_lo:s_hi]
         grip_pos = np.asarray(ep["gripper_position"], dtype=np.float32)[s_lo:s_hi]
+        ee_pose = np.asarray(ep["ee_pose"], dtype=np.float32)[s_lo:s_hi]
         actions = np.asarray(ep["action"], dtype=np.float32)[s_lo:s_hi]
         ext_imgs = np.asarray(ep["exterior_rgb"], dtype=np.uint8)[s_lo:s_hi]
         wrist_imgs = np.asarray(ep["wrist_rgb"], dtype=np.uint8)[s_lo:s_hi]
@@ -204,14 +216,23 @@ def export_to_openpi_lerobot(
         img_shape = tuple(int(x) for x in ext_imgs.shape[1:4])
         n_steps = int(qpos.shape[0])
 
+        if state_rep_key == "ee_rot6d":
+            grip_flat = grip_pos.reshape(n_steps, -1)[:, 0]
+            base_state = np.stack(
+                [build_ee_rot6d_state(ee_pose[t], float(grip_flat[t])) for t in range(n_steps)],
+                axis=0,
+            ).astype(np.float32)
+        else:
+            base_state = qpos.astype(np.float32)
+
         if include_value_state:
             if stage is not None and str(stage).strip().lower() == "vcr":
                 v_col = np.clip(val_labels, 0.0, 1.0).reshape(n_steps, 1).astype(np.float32)
             else:
                 v_col = np.full((n_steps, 1), float(fixed_value_token), dtype=np.float32)
-            state_out = np.concatenate([qpos, v_col], axis=-1).astype(np.float32)
+            state_out = np.concatenate([base_state, v_col], axis=-1).astype(np.float32)
         else:
-            state_out = qpos.astype(np.float32)
+            state_out = base_state.astype(np.float32)
 
         all_states.append(state_out)
         all_actions.append(actions)
@@ -330,7 +351,15 @@ def export_to_openpi_lerobot(
         flush=True,
     )
 
-    state_dim = 9 if include_value_state else 8
+    states_cat = np.concatenate(all_states, axis=0)
+    actions_cat = np.concatenate(all_actions, axis=0)
+    state_dim = int(states_cat.shape[-1])
+    action_dim = int(actions_cat.shape[-1])
+    resolved_control_mode = (
+        str(control_mode).strip()
+        if control_mode
+        else ("pd_ee_delta_pose" if action_dim == 7 else "pd_joint_pos")
+    )
 
     with open(meta_dir / "tasks.jsonl", "w", encoding="utf-8") as f:
         for prompt, idx in sorted(task_to_idx.items(), key=lambda kv: kv[1]):
@@ -346,7 +375,7 @@ def export_to_openpi_lerobot(
             "observation.images.exterior": {"dtype": "image", "shape": list(img_shape), "names": ["height", "width", "channel"]},
             "observation.images.wrist": {"dtype": "image", "shape": list(img_shape), "names": ["height", "width", "channel"]},
             "observation.state": {"dtype": "float32", "shape": [state_dim]},
-            "action": {"dtype": "float32", "shape": [8]},
+            "action": {"dtype": "float32", "shape": [action_dim]},
             "value_label": {"dtype": "float32", "shape": [1]},
             "pas_vf_progress": {"dtype": "float32", "shape": [1]},
         }
@@ -357,7 +386,7 @@ def export_to_openpi_lerobot(
             "observation/joint_position": {"dtype": "float32", "shape": [7]},
             "observation/gripper_position": {"dtype": "float32", "shape": [1]},
             "observation/state": {"dtype": "float32", "shape": [state_dim]},
-            "actions": {"dtype": "float32", "shape": [8]},
+            "actions": {"dtype": "float32", "shape": [action_dim]},
             "value_label": {"dtype": "float32", "shape": [1]},
             "pas_vf_progress": {"dtype": "float32", "shape": [1]},
         }
@@ -368,6 +397,8 @@ def export_to_openpi_lerobot(
         "schema": schema_key,
         "stage": stage or "all",
         "include_value_state": bool(include_value_state),
+        "control_mode": resolved_control_mode,
+        "state_representation": state_rep_key,
         "robot_type": "panda_wristcam",
         "fps": int(fps),
         "total_episodes": len(episodes_meta),
@@ -380,8 +411,6 @@ def export_to_openpi_lerobot(
     with open(meta_dir / "info.json", "w", encoding="utf-8") as f:
         json.dump(info_doc, f, indent=2)
 
-    states_cat = np.concatenate(all_states, axis=0)
-    actions_cat = np.concatenate(all_actions, axis=0)
     norm_stats = _compute_norm_stats(states_cat, actions_cat)
     with open(out_root / "norm_stats.json", "w", encoding="utf-8") as f:
         json.dump(norm_stats, f, indent=2)
@@ -390,6 +419,12 @@ def export_to_openpi_lerobot(
         smol_stats = {
             "observation.state": norm_stats["norm_stats"]["state"],
             "action": norm_stats["norm_stats"]["actions"],
+            "_meta": {
+                "control_mode": resolved_control_mode,
+                "state_representation": state_rep_key,
+                "state_dim": state_dim,
+                "action_dim": action_dim,
+            },
         }
         with open(meta_dir / "stats.json", "w", encoding="utf-8") as f:
             json.dump(smol_stats, f, indent=2)
@@ -399,7 +434,10 @@ def export_to_openpi_lerobot(
         "repo_id": repo_id,
         "schema": schema_key,
         "stage": stage or "all",
+        "control_mode": resolved_control_mode,
+        "state_representation": state_rep_key,
         "state_dim": state_dim,
+        "action_dim": action_dim,
         "format": shard_ext,
         "total_episodes": len(episodes_meta),
         "skipped_episodes": skipped_episodes,

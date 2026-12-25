@@ -16,6 +16,7 @@ import numpy as np
 
 from ..core.seed_manager import validate_seed
 from ..core.types import (
+    build_ee_rot6d_state,
     euler_to_quat_wxyz,
     pose7_compose,
     pose7_inverse,
@@ -125,6 +126,7 @@ class MockSingleArmManiSkillEnv(SingleArmEnvBase):
         self._home_qpos = self._qpos[:7].astype(np.float32).copy()
         self._qvel = np.zeros(8, dtype=np.float64)
         self._tcp_pose = self._qpos_to_tcp_pose(self._qpos)
+        self._home_ee_pose = self._tcp_pose.copy()
 
         if self.task_id == "StackCube-v1":
             ax, ay = rng.uniform(-0.10, -0.02), rng.uniform(-0.10, 0.10)
@@ -155,19 +157,37 @@ class MockSingleArmManiSkillEnv(SingleArmEnvBase):
 
     def step(self, action: np.ndarray) -> Tuple[Dict[str, Any], float, bool, bool, Dict[str, Any]]:
         act = np.asarray(action, dtype=np.float64).reshape(-1)
-        if act.shape[0] != 8:
-            raise ValueError(f"Expected 8D pd_joint_pos action, got shape {act.shape}.")
+        if act.shape[0] != self.action_dim:
+            raise ValueError(f"Expected {self.action_dim}D {self.control_mode} action, got shape {act.shape}.")
 
         prev_qpos = self._qpos.copy()
         prev_grip_closed = prev_qpos[7] <= 0.0
 
-        # PD step towards commanded joint targets
-        max_delta = 0.06
-        delta_arm = np.clip(act[:7] - self._qpos[:7], -max_delta, max_delta)
-        self._qpos[:7] = self._qpos[:7] + delta_arm
-        self._qpos[7] = float(np.clip(act[7], -1.0, 1.0))
-        self._qvel = self._qpos - prev_qpos
-        self._tcp_pose = self._qpos_to_tcp_pose(self._qpos)
+        if self.control_mode == "pd_ee_delta_pose":
+            pos_lim, rot_lim = self.get_ee_delta_limits()
+            dpos = np.clip(act[:3], -1.0, 1.0) * pos_lim
+            drot = np.clip(act[3:6], -1.0, 1.0) * rot_lim
+            q_delta = euler_to_quat_wxyz(float(drot[0]), float(drot[1]), float(drot[2]))
+            next_pos = self._tcp_pose[:3] + dpos
+            next_quat = pose7_compose(
+                np.array([0.0, 0.0, 0.0, *q_delta], dtype=np.float64),
+                np.array([0.0, 0.0, 0.0, *self._tcp_pose[3:7]], dtype=np.float64),
+            )[3:7]
+            target_tcp = np.concatenate([next_pos, next_quat])
+            ik_q = self.solve_ik_to_qpos(target_tcp, float(np.clip(act[6], -1.0, 1.0)))
+            if ik_q is not None:
+                self._qpos[:7] = ik_q[:7].astype(np.float64)
+            self._qpos[7] = float(np.clip(act[6], -1.0, 1.0))
+            self._qvel = self._qpos - prev_qpos
+            self._tcp_pose = target_tcp
+        else:
+            # PD step towards commanded joint targets
+            max_delta = 0.06
+            delta_arm = np.clip(act[:7] - self._qpos[:7], -max_delta, max_delta)
+            self._qpos[:7] = self._qpos[:7] + delta_arm
+            self._qpos[7] = float(np.clip(act[7], -1.0, 1.0))
+            self._qvel = self._qpos - prev_qpos
+            self._tcp_pose = self._qpos_to_tcp_pose(self._qpos)
 
         now_grip_closed = self._qpos[7] <= 0.0
 
@@ -320,6 +340,7 @@ class MockSingleArmManiSkillEnv(SingleArmEnvBase):
             "joint_position": qpos32[:7].copy(),
             "gripper_position": qpos32[7:8].copy(),
             "ee_pose": self._tcp_pose.astype(np.float32).copy(),
+            "ee_rot6d": build_ee_rot6d_state(self._tcp_pose, float(qpos32[7])),
             "exterior_rgb": ext_rgb,
             "wrist_rgb": wrist_rgb,
             "instruction": self.instruction,

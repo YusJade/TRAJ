@@ -112,6 +112,117 @@ def pose7_inverse(p: np.ndarray) -> np.ndarray:
     return np.concatenate([pos_inv, q_inv])
 
 
+def quat_wxyz_to_rotmat(q: np.ndarray) -> np.ndarray:
+    """Convert wxyz unit quaternion to 3x3 rotation matrix."""
+    w, x, y, z = quat_normalize(q)
+    return np.array(
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w)],
+            [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w)],
+            [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ],
+        dtype=np.float64,
+    )
+
+
+def rotmat_to_rot6d(R: np.ndarray) -> np.ndarray:
+    """Continuous 6D rotation representation (first two columns of R, Zhou et al. CVPR 2019)."""
+    R = np.asarray(R, dtype=np.float64)
+    return np.concatenate([R[:, 0], R[:, 1]], axis=0)
+
+
+def quat_wxyz_to_rot6d(q: np.ndarray) -> np.ndarray:
+    """Convert wxyz quaternion directly to continuous 6D rotation vector (zero sign-flip)."""
+    return rotmat_to_rot6d(quat_wxyz_to_rotmat(q))
+
+
+def rotmat_to_rotvec(R: np.ndarray) -> np.ndarray:
+    """Convert 3x3 rotation matrix to axis-angle vector (radians) in SO(3)."""
+    R = np.asarray(R, dtype=np.float64)
+    trace = float(np.trace(R))
+    cos_theta = max(-1.0, min(1.0, 0.5 * (trace - 1.0)))
+    theta = math.acos(cos_theta)
+    if theta < 1e-7:
+        return 0.5 * np.array(
+            [R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]],
+            dtype=np.float64,
+        )
+    if abs(math.pi - theta) < 1e-5:
+        # Near pi: extract axis from symmetric part (R + I) / 2
+        diag = np.maximum(0.0, 0.5 * (np.diag(R) + 1.0))
+        axis = np.sqrt(diag)
+        if axis[0] >= axis[1] and axis[0] >= axis[2]:
+            if R[0, 1] + R[1, 0] < 0:
+                axis[1] = -axis[1]
+            if R[0, 2] + R[2, 0] < 0:
+                axis[2] = -axis[2]
+        elif axis[1] >= axis[2]:
+            if R[0, 1] + R[1, 0] < 0:
+                axis[0] = -axis[0]
+            if R[1, 2] + R[2, 1] < 0:
+                axis[2] = -axis[2]
+        else:
+            if R[0, 2] + R[2, 0] < 0:
+                axis[0] = -axis[0]
+            if R[1, 2] + R[2, 1] < 0:
+                axis[1] = -axis[1]
+        norm = float(np.linalg.norm(axis))
+        if norm > 1e-12:
+            axis = axis / norm
+        return axis * theta
+    sin_theta = math.sin(theta)
+    axis = np.array(
+        [R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]],
+        dtype=np.float64,
+    ) / (2.0 * sin_theta)
+    return axis * theta
+
+
+def rotvec_to_rotmat(rotvec: np.ndarray) -> np.ndarray:
+    """Convert axis-angle vector (radians) to 3x3 rotation matrix via Rodrigues formula."""
+    v = np.asarray(rotvec, dtype=np.float64)
+    theta = float(np.linalg.norm(v))
+    if theta < 1e-10:
+        return np.eye(3, dtype=np.float64)
+    k = v / theta
+    K = np.array(
+        [
+            [0.0, -k[2], k[1]],
+            [k[2], 0.0, -k[0]],
+            [-k[1], k[0], 0.0],
+        ],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + math.sin(theta) * K + (1.0 - math.cos(theta)) * (K @ K)
+
+
+def rotmat_to_euler_xyz(R: np.ndarray) -> np.ndarray:
+    """Convert 3x3 rotation matrix to intrinsic XYZ Euler angles (matches ManiSkill3 euler_angles_to_matrix 'XYZ').
+
+    R = R_x(a) @ R_y(b) @ R_z(c):
+      R[0, 2] = sin(b)
+      R[1, 2] = -sin(a) * cos(b), R[2, 2] = cos(a) * cos(b)
+      R[0, 1] = -cos(b) * sin(c), R[0, 0] = cos(b) * cos(c)
+    """
+    R = np.asarray(R, dtype=np.float64)
+    sb = max(-1.0, min(1.0, float(R[0, 2])))
+    b = math.asin(sb)
+    if abs(sb) < 1.0 - 1e-7:
+        a = math.atan2(-float(R[1, 2]), float(R[2, 2]))
+        c = math.atan2(-float(R[0, 1]), float(R[0, 0]))
+    else:
+        a = math.atan2(float(R[2, 1]), float(R[1, 1]))
+        c = 0.0
+    return np.array([a, b, c], dtype=np.float64)
+
+
+def build_ee_rot6d_state(ee_pose7: np.ndarray, gripper_pos: float) -> np.ndarray:
+    """Build continuous 10D TCP proprioception: [tcp_x, tcp_y, tcp_z, rot6d(6), gripper_pos(1)]."""
+    pose = np.asarray(ee_pose7, dtype=np.float64).reshape(-1)
+    r6 = quat_wxyz_to_rot6d(pose[3:7])
+    return np.concatenate([pose[:3], r6, np.array([float(gripper_pos)], dtype=np.float64)], axis=0).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
 # Trajectory & Planner primitives
 # ---------------------------------------------------------------------------

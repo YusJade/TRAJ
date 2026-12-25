@@ -54,18 +54,100 @@ class BaseTaskPlanner(abc.ABC):
         self.gripper_closed_val: float = float(robot_cfg.get("gripper_closed", -1.0))
         self._current_gripper_cmd: float = self.gripper_open_val
 
+    def _execute_primitive_ee_delta(
+        self,
+        cmd: PrimitiveCommand,
+        recorder: Optional[TrajectoryRecorder] = None,
+        attempt_to_mark_onset: Optional[AttemptRecord] = None,
+    ) -> bool:
+        """Execute one `PrimitiveCommand` via closed-loop Cartesian servo inside `pd_ee_delta_pose`."""
+        onset_recorded = False
+
+        def _record_and_step(act7: np.ndarray) -> None:
+            nonlocal onset_recorded
+            obs_before = self.env.get_obs()
+            if recorder is not None:
+                frame_idx = recorder.record_step(obs_before, act7, phase=cmd.phase)
+                if (
+                    cmd.error_onset_marker
+                    and attempt_to_mark_onset is not None
+                    and not onset_recorded
+                    and attempt_to_mark_onset.error_onset_frame < 0
+                ):
+                    attempt_to_mark_onset.error_onset_frame = frame_idx
+                    attempt_to_mark_onset.onset_reason = f"marker:{cmd.error_onset_marker}"
+                    onset_recorded = True
+            self.env.step(act7)
+
+        if cmd.primitive_type == "move_pose":
+            if cmd.target_pose is None:
+                raise ValueError("move_pose command requires target_pose.")
+            substage = str(cmd.metadata.get("substage", "")) if isinstance(cmd.metadata, dict) else ""
+            # Tighter precision and gentler speed during vertical approach / place
+            is_precision = bool(cmd.use_screw) or substage in ("approach_grasp", "place")
+            pos_tol = 0.0025 if is_precision else 0.005
+            rot_tol = 0.025 if is_precision else 0.04
+            max_pos_step = 0.028 if is_precision else 0.042
+            max_rot_step = 0.075 if is_precision else 0.095
+            max_servo_steps = 45
+            prev_err = float("inf")
+            stall_count = 0
+
+            for _ in range(max_servo_steps):
+                if self.env.step_count >= self.env.max_steps:
+                    break
+                act7, pos_err, rot_err = self.env.compute_ee_delta_action(
+                    target_ee_pose=cmd.target_pose,
+                    gripper_cmd=self._current_gripper_cmd,
+                    kp_pos=1.6,
+                    kp_rot=1.6,
+                    max_pos_step=max_pos_step,
+                    max_rot_step=max_rot_step,
+                )
+                if pos_err <= pos_tol and rot_err <= rot_tol:
+                    break
+                _record_and_step(act7)
+                # Track convergence stall so we don't burn frames if physically blocked/settled
+                combined_err = pos_err + 0.1 * rot_err
+                if combined_err >= prev_err - 3e-4 and pos_err < 0.010 and rot_err < 0.08:
+                    stall_count += 1
+                    if stall_count >= 4:
+                        break
+                else:
+                    stall_count = 0
+                prev_err = min(prev_err, combined_err)
+            return True
+
+        if cmd.primitive_type in ("set_gripper", "hold"):
+            n_steps = max(1, int(cmd.steps))
+            act7 = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, float(self._current_gripper_cmd)], dtype=np.float32)
+            for _ in range(n_steps):
+                if self.env.step_count >= self.env.max_steps:
+                    break
+                _record_and_step(act7)
+            return True
+
+        raise ValueError(f"Unknown primitive_type '{cmd.primitive_type}'.")
+
     def execute_primitive(
         self,
         cmd: PrimitiveCommand,
         recorder: Optional[TrajectoryRecorder] = None,
         attempt_to_mark_onset: Optional[AttemptRecord] = None,
     ) -> bool:
-        """Convert one `PrimitiveCommand` into 8D `pd_joint_pos` env steps and record transitions."""
+        """Convert one `PrimitiveCommand` into env steps (`pd_joint_pos` or `pd_ee_delta_pose`) and record transitions."""
         if self.env.step_count >= self.env.max_steps:
             return False
 
         if cmd.gripper_state is not None:
             self._current_gripper_cmd = float(cmd.gripper_state)
+
+        if getattr(self.env, "control_mode", "pd_joint_pos") == "pd_ee_delta_pose":
+            return self._execute_primitive_ee_delta(
+                cmd=cmd,
+                recorder=recorder,
+                attempt_to_mark_onset=attempt_to_mark_onset,
+            )
 
         if cmd.primitive_type == "move_pose":
             if cmd.target_pose is None:
@@ -132,8 +214,9 @@ class BaseTaskPlanner(abc.ABC):
     ) -> None:
         if num_frames <= 0:
             return
-        obs = self.env.get_obs()
-        self._current_gripper_cmd = float(obs["qpos"][7])
+        if getattr(self.env, "control_mode", "pd_joint_pos") != "pd_ee_delta_pose":
+            obs = self.env.get_obs()
+            self._current_gripper_cmd = float(obs["qpos"][7])
         cmd = PrimitiveCommand(
             stage_name="hold",
             primitive_type="hold",
@@ -156,11 +239,23 @@ class BaseTaskPlanner(abc.ABC):
         recorder: Optional[TrajectoryRecorder],
         phase_prefix: str,
     ) -> None:
-        """Smoothly interpolate arm joints back to `_home_qpos` with gripper open.
+        """Smoothly retract arm back to home pose with gripper open."""
+        if getattr(self.env, "control_mode", "pd_joint_pos") == "pd_ee_delta_pose":
+            home_ee = getattr(self.env, "_home_ee_pose", None)
+            if home_ee is None:
+                return
+            self._current_gripper_cmd = self.gripper_open_val
+            retract_cmd = PrimitiveCommand(
+                stage_name="safe_retract",
+                primitive_type="move_pose",
+                target_pose=np.asarray(home_ee, dtype=np.float64),
+                gripper_state=self.gripper_open_val,
+                use_screw=False,
+                phase=f"{phase_prefix}_safe_retract",
+            )
+            self.execute_primitive(retract_cmd, recorder=recorder)
+            return
 
-        Policy rollout drift can leave the arm in a self-collision state where `mplib`
-        refuses to plan; retracting in joint space restores a collision-free start pose.
-        """
         home = getattr(self.env, "_home_qpos", None)
         if home is None:
             return

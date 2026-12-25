@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 import numpy as np
 
+from ..core.types import build_ee_rot6d_state
 from .base import SingleArmPolicy
 
 
@@ -13,22 +14,34 @@ def encode_smolvla_obs(
     instruction: str,
     value_token: Optional[float] = 1.0,
     use_value_state: bool = True,
+    state_representation: str = "qpos",
 ) -> Dict[str, Any]:
     """Pack ManiSkill single-arm obs into LeRobot SmolVLA numpy dict before torch conversion.
 
     Produces:
       - `observation.images.exterior`: float32 [1, 3, H, W] in [0, 1]
       - `observation.images.wrist`: float32 [1, 3, H, W] in [0, 1]
-      - `observation.state`: float32 [1, 9] (`[q1..q7, gripper_pos, v_t]`) when `use_value_state=True`,
-        else float32 [1, 8]
+      - `observation.state`:
+          * `state_representation == "qpos"`: float32 [1, 9] (`[q1..q7, gripper_pos, v_t]`) or [1, 8]
+          * `state_representation == "ee_rot6d"`: float32 [1, 11] (`[tcp_xyz(3), rot6d(6), gripper_pos(1), v_t]`) or [1, 10]
       - `task`: [instruction]
     """
-    qpos = np.asarray(obs["qpos"], dtype=np.float32).reshape(-1)[:8]
+    rep = str(state_representation or "qpos").strip().lower()
+    if rep == "ee_rot6d":
+        if "ee_rot6d" in obs:
+            base_state = np.asarray(obs["ee_rot6d"], dtype=np.float32).reshape(-1)[:10]
+        else:
+            ee_pose = np.asarray(obs["ee_pose"], dtype=np.float32).reshape(-1)[:7]
+            grip = float(np.asarray(obs.get("gripper_position", obs["qpos"][7:8]), dtype=np.float32).reshape(-1)[0])
+            base_state = build_ee_rot6d_state(ee_pose, grip)
+    else:
+        base_state = np.asarray(obs["qpos"], dtype=np.float32).reshape(-1)[:8]
+
     if use_value_state:
         v_val = 1.0 if value_token is None else float(np.clip(value_token, 0.0, 1.0))
-        state = np.concatenate([qpos, np.array([v_val], dtype=np.float32)], axis=0)
+        state = np.concatenate([base_state, np.array([v_val], dtype=np.float32)], axis=0)
     else:
-        state = qpos
+        state = base_state
 
     def _to_chw_float(img: Any) -> np.ndarray:
         arr = np.asarray(img)
@@ -80,6 +93,8 @@ class SmolVLALocalPolicy(SingleArmPolicy):
         use_bf16: bool = True,
         stats_path: Optional[str] = None,
         policy_obj: Any = None,
+        state_representation: Optional[str] = None,
+        action_dim: Optional[int] = None,
     ) -> None:
         super().__init__(
             name="smolvla_local",
@@ -95,6 +110,12 @@ class SmolVLALocalPolicy(SingleArmPolicy):
         self.stats_path = stats_path
         self._stats: Optional[Dict[str, Any]] = None
         self._tokenizer: Any = None
+        self._state_representation_override = state_representation
+        self._action_dim_override = action_dim
+        self._resolved_state_representation: str = str(state_representation or "qpos")
+        self._resolved_action_dim: int = int(action_dim) if action_dim is not None else 8
+        self._resolved_control_mode: str = "pd_joint_pos"
+        self._load_stats_only()
 
     def _resolve_device(self) -> str:
         if self._resolved_device is not None:
@@ -134,7 +155,7 @@ class SmolVLALocalPolicy(SingleArmPolicy):
         self._load_aux()
         return self._policy
 
-    def _load_aux(self) -> None:
+    def _load_stats_only(self) -> None:
         import json
         from pathlib import Path
 
@@ -146,6 +167,49 @@ class SmolVLALocalPolicy(SingleArmPolicy):
             )
             if stats_file.is_file():
                 self._stats = json.loads(stats_file.read_text(encoding="utf-8"))
+
+        stats = self._stats or {}
+        meta = stats.get("_meta") if isinstance(stats.get("_meta"), dict) else {}
+
+        if self._state_representation_override:
+            self._resolved_state_representation = str(self._state_representation_override).strip().lower()
+        elif meta.get("state_representation"):
+            self._resolved_state_representation = str(meta["state_representation"]).strip().lower()
+        elif isinstance(stats.get("observation.state"), dict) and len(stats["observation.state"].get("mean", [])) in (10, 11):
+            self._resolved_state_representation = "ee_rot6d"
+        else:
+            self._resolved_state_representation = "qpos"
+
+        if self._action_dim_override is not None:
+            self._resolved_action_dim = int(self._action_dim_override)
+        elif meta.get("action_dim"):
+            self._resolved_action_dim = int(meta["action_dim"])
+        elif isinstance(stats.get("action"), dict) and len(stats["action"].get("mean", [])) > 0:
+            self._resolved_action_dim = len(stats["action"]["mean"])
+        else:
+            self._resolved_action_dim = 8
+
+        if meta.get("control_mode"):
+            self._resolved_control_mode = str(meta["control_mode"])
+        elif self._resolved_action_dim == 7:
+            self._resolved_control_mode = "pd_ee_delta_pose"
+        else:
+            self._resolved_control_mode = "pd_joint_pos"
+
+    @property
+    def state_representation(self) -> str:
+        return self._resolved_state_representation
+
+    @property
+    def action_dim(self) -> int:
+        return self._resolved_action_dim
+
+    @property
+    def control_mode(self) -> str:
+        return self._resolved_control_mode
+
+    def _load_aux(self) -> None:
+        self._load_stats_only()
         if self._tokenizer is None:
             tok = None
             try:
@@ -169,6 +233,7 @@ class SmolVLALocalPolicy(SingleArmPolicy):
             instruction=self.instruction,
             value_token=self.value_token,
             use_value_state=self.use_value_state,
+            state_representation=self._resolved_state_representation,
         )
 
         # Support injected mock/callable policies in unit tests without requiring torch
@@ -179,7 +244,7 @@ class SmolVLALocalPolicy(SingleArmPolicy):
                 arr = arr[0]
             if arr.ndim == 1:
                 arr = arr[None, :]
-            return arr[:, :8]
+            return arr[:, : self._resolved_action_dim]
 
         import torch
 
@@ -239,4 +304,4 @@ class SmolVLALocalPolicy(SingleArmPolicy):
             std = np.maximum(np.asarray(at["std"], dtype=np.float32), 1e-6)
             if arr.shape[-1] == mean.shape[0]:
                 arr = arr * std + mean
-        return arr[:, :8].astype(np.float32)
+        return arr[:, : self._resolved_action_dim].astype(np.float32)
