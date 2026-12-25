@@ -186,7 +186,9 @@ class StackCubePlanner(BaseTaskPlanner):
             float(st_after_lift["cube_half_size"]),
             phase="normal",
         )
-        self.execute_commands(place_cmds, recorder=recorder)
+        if interceptor is not None and active_attempt is None:
+            place_cmds, active_attempt = interceptor("place", place_cmds, self.env, recorder)
+        self.execute_commands(place_cmds, recorder=recorder, attempt=active_attempt)
         return self.env.is_success(), active_attempt
 
     def recover_from_current_state(
